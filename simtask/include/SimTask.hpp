@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 /* User-defined entry points. SimTask.lib owns main() and the control protocol. */
@@ -40,7 +41,24 @@ namespace SimTask {
         }
     };
 
+    struct BlockInstance {
+        void* address;
+        void* order;
+        std::uint64_t type_id;
+    };
+
+    constexpr std::uint64_t block_type_id(std::string_view key) noexcept {
+        std::uint64_t hash = 14695981039346656037ull;
+        for (unsigned char byte : key) hash = (hash ^ byte) * 1099511628211ull;
+        return hash;
+    }
+
+    std::size_t block_count() noexcept;
+    bool visit_blocks(bool (*visitor)(BlockInstance, void*), void* context);
+
     Variable getvar(std::string_view name) noexcept;
+    void* object_address(std::string_view name) noexcept;
+    std::span<void* const> getvars(std::string_view type, std::string_view base_type = {}) noexcept;
 }
 
 void TASKINIT();

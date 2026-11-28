@@ -179,7 +179,8 @@ private:
     prepared_token split_greater{};
     bool has_split_greater = false;
     [[nodiscard]] server_status parse_template(identity_ref scope) noexcept;
-    [[nodiscard]] server_status instantiate_template(identity_ref& identity, resolved_type& output, identity_ref argument_scope) noexcept;
+    [[nodiscard]] server_status instantiate_template(identity_ref& identity, resolved_type& output,
+        identity_ref argument_scope, bool resolve_only = false) noexcept;
     [[nodiscard]] server_status parse_using(identity_ref scope) noexcept;
     [[nodiscard]] server_status expect_template_close() noexcept;
     [[nodiscard]] server_status parse_integer_expression(std::int64_t& output, int minimum = 0, unsigned depth = 0) noexcept;
@@ -266,6 +267,7 @@ private:
         construction_value value{};
         file_id file{};
         source_range source{};
+        bool address = false;
     };
     struct record_nested_state final {
         identity_ref owner{};

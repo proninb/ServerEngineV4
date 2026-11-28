@@ -436,6 +436,11 @@ public:
 
     [[nodiscard]] server_status end_root() noexcept;
 
+    // Construction-only merge of newly created links belonging to closed
+    // roots. The staging map must contain only new link contributions.
+    // Dependency and initialization ranges are not modified.
+    [[nodiscard]] server_status merge_deferred_links(const source_map& staged) noexcept;
+
     [[nodiscard]] server_status finalize(
         std::size_t file_count,
         const identity_space& identities,

@@ -20,7 +20,12 @@ manager::~manager() { terminate(); }
 bool manager::start(task_configuration value,
                     const std::filesystem::path& project_directory,
                     std::uint32_t timeout_ms, const shm_attachment& attachment,
-                    std::string& error) {
+                    std::string& error, std::string_view selected) {
+    if (!selected.empty() && std::none_of(value.tasks.begin(), value.tasks.end(),
+            [&](const auto& task) { return task.enabled && task.id == selected; })) {
+        error = "Unknown or disabled Task: " + std::string(selected);
+        return false;
+    }
     if (!terminate()) { error = "Task cleanup pending; start rejected"; return false; }
     no_barrier_mode = !system_table && std::getenv("TASK_PERF52_NO_BARRIER") &&
         std::string(std::getenv("TASK_PERF52_NO_BARRIER")) == "1";
@@ -48,6 +53,10 @@ bool manager::start(task_configuration value,
     for (const auto index : configuration.execution_order) {
         const auto& task = configuration.tasks[index];
         if (!task.enabled) continue;
+        if (!selected.empty() && task.id != selected) {
+            kill_requested[index].store(true, std::memory_order_relaxed);
+            continue;
+        }
         auto executable = std::filesystem::path(task.executable);
         if (executable.is_relative()) executable = project_directory / executable;
         workers[index].child = std::make_unique<process>();
@@ -383,7 +392,7 @@ void manager::stop_completion() noexcept {
     }
 }
 
-bool manager::tick(std::uint64_t cycle, bool frozen, std::string& error) {
+bool manager::tick(std::uint64_t cycle, bool frozen, std::string& error, tick_wait wait) {
     if (cleanup_pending) { error = "Task cleanup pending; dispatch rejected"; return false; }
     // The system table requires a complete barrier for consistent Task snapshots.
     if (no_barrier_mode)
@@ -478,7 +487,8 @@ bool manager::tick(std::uint64_t cycle, bool frozen, std::string& error) {
                     dispatched_ok = false;
                     break;
                 }
-                s.deadlines[index] = GetTickCount64() + child.timeout_ms();
+                if (wait == tick_wait::configured_timeout)
+                    s.deadlines[index] = GetTickCount64() + child.timeout_ms();
                 s.handle_tasks.push_back(index);
                 s.handles.push_back(child.completion_handle());
                 s.handles.push_back(child.process_handle());
@@ -488,12 +498,15 @@ bool manager::tick(std::uint64_t cycle, bool frozen, std::string& error) {
             std::size_t outstanding = s.handle_tasks.size();
             s.done.assign(s.handle_tasks.size(), 0);
             while (outstanding) {
-                ULONGLONG nearest = ~ULONGLONG{0};
-                for (std::size_t k = 0; k < s.done.size(); ++k)
-                    if (!s.done[k]) nearest = (std::min)(nearest, s.deadlines[s.handle_tasks[k]]);
-                const auto now = GetTickCount64();
-                const auto wait_ms = now >= nearest ? DWORD{0} :
-                    static_cast<DWORD>((std::min<ULONGLONG>)(nearest - now, 0xFFFFFFFEull));
+                DWORD wait_ms = INFINITE;
+                if (wait == tick_wait::configured_timeout) {
+                    ULONGLONG nearest = ~ULONGLONG{0};
+                    for (std::size_t k = 0; k < s.done.size(); ++k)
+                        if (!s.done[k]) nearest = (std::min)(nearest, s.deadlines[s.handle_tasks[k]]);
+                    const auto now = GetTickCount64();
+                    wait_ms = now >= nearest ? DWORD{0} :
+                        static_cast<DWORD>((std::min<ULONGLONG>)(nearest - now, 0xFFFFFFFEull));
+                }
                 // Remove completed handles to prevent a signalled process handle
                 // from repeatedly winning the wait.
                 s.waiting.clear();
@@ -887,6 +900,16 @@ bool manager::restart_one(const std::string& id, std::size_t& index, std::string
         kill_requested[index].store(false, std::memory_order_release);
     }
     if (system_table) system_table->task_restarted(index);
+    return true;
+}
+
+bool manager::restart_stopped(std::string& error) {
+    for (const auto index : configuration.execution_order) {
+        const auto& task = configuration.tasks[index];
+        if (!task.enabled || workers[index].child) continue;
+        std::size_t restarted = 0;
+        if (!restart_one(task.id, restarted, error)) return false;
+    }
     return true;
 }
 

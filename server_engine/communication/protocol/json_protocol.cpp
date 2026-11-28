@@ -1125,6 +1125,14 @@ json_decode_result decode_json_request(
             } else if (command == "FREEZE") {
                 request.kind =
                     server_request_kind::freeze;
+            } else if (command == "STEP") {
+                request.kind = server_request_kind::step;
+            } else if (command == "RUN_TASKS") {
+                request.kind = server_request_kind::run_tasks;
+            } else if (command == "KILL_TASKS") {
+                request.kind = server_request_kind::kill_tasks;
+            } else if (command == "RUN_TASK") {
+                request.kind = server_request_kind::run_task;
             } else if (command == "KILL_TASK") {
                 request.kind =
                     server_request_kind::kill_task;
@@ -1161,6 +1169,7 @@ json_decode_result decode_json_request(
                         handler.path_value);
                 break;
 
+            case server_request_kind::run_task:
             case server_request_kind::kill_task:
             case server_request_kind::start_task:
                 if (!only(handler.seen, name_bit) ||
@@ -1308,6 +1317,9 @@ json_decode_result decode_json_request(
             case server_request_kind::list_ic:
             case server_request_kind::run:
             case server_request_kind::freeze:
+            case server_request_kind::step:
+            case server_request_kind::run_tasks:
+            case server_request_kind::kill_tasks:
             case server_request_kind::shutdown:
                 if (!only(
                         handler.seen,

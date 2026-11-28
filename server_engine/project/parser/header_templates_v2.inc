@@ -209,8 +209,8 @@ server_status header_parser_v2::parse_using(identity_ref scope) noexcept {
     status = parse_array_suffix(type);
     if (!succeeded(status)) return status;
     derived_type_record array_shape;
-    const bool array_alias = G.derived(type.type, array_shape) &&
-        array_shape.kind == derived_type_kind::bounded_array;
+    const bool derived_alias = G.derived(type.type, array_shape) &&
+        (array_shape.kind == derived_type_kind::bounded_array || array_shape.kind == derived_type_kind::pointer);
     intrinsic_type intrinsic;
     if (!G.intrinsic(type.type, intrinsic)) {
         type_handle handle;
@@ -218,8 +218,8 @@ server_status header_parser_v2::parse_using(identity_ref scope) noexcept {
         intrinsic = entry && entry->scalar_named() && entry->kind != graph_type_kind::enumeration
             ? entry->storage_intrinsic() : intrinsic_type::none;
     }
-    if (!array_alias && (intrinsic < intrinsic_type::bool_type || intrinsic > intrinsic_type::long_double_type))
-        return fail(parser_v2_failure_kind::unsupported, "Using aliases require a scalar or bounded array type");
+    if (!derived_alias && (intrinsic < intrinsic_type::bool_type || intrinsic > intrinsic_type::long_double_type))
+        return fail(parser_v2_failure_kind::unsupported, "Using aliases require a scalar, pointer or bounded array type");
     if (!at(token_kind::semicolon))
         return fail(parser_v2_failure_kind::syntax, "Expected ';' after using alias");
     identity_ref identity;
@@ -228,17 +228,17 @@ server_status header_parser_v2::parse_using(identity_ref scope) noexcept {
     for (const auto& definition : templates->records)
         if (definition.identity == identity)
             return fail(parser_v2_failure_kind::semantic, "Using alias conflicts with a template name");
-    const auto previous_array = templates->array_aliases.find(identity.value());
-    if (array_alias) {
+    const auto previous_alias = templates->derived_aliases.find(identity.value());
+    if (derived_alias) {
         if (bits.bit_count || G.find_type(identity) ||
-            (previous_array != templates->array_aliases.end() && previous_array->second != type.type))
-            return fail(parser_v2_failure_kind::semantic, "Conflicting array using alias");
-        try { templates->array_aliases.emplace(identity.value(), type.type); }
+            (previous_alias != templates->derived_aliases.end() && previous_alias->second != type.type))
+            return fail(parser_v2_failure_kind::semantic, "Conflicting derived-type using alias");
+        try { templates->derived_aliases.emplace(identity.value(), type.type); }
         catch (...) { return server_status::io_error; }
         return consume();
     }
-    if (previous_array != templates->array_aliases.end())
-        return fail(parser_v2_failure_kind::semantic, "Using alias conflicts with an array alias");
+    if (previous_alias != templates->derived_aliases.end())
+        return fail(parser_v2_failure_kind::semantic, "Using alias conflicts with a derived-type alias");
     const bool repeated = static_cast<bool>(G.find_type(identity));
     type_handle handle;
     if (bits.bit_count > bit_storage_width(intrinsic))
@@ -288,12 +288,13 @@ server_status header_parser_v2::parse_template(identity_ref scope) noexcept {
             if (at(token_kind::greater))
                 return fail(parser_v2_failure_kind::syntax, "Trailing comma in template parameters");
         }
-        if (definition.parameters.empty())
-            return fail(parser_v2_failure_kind::unsupported, "Explicit template specializations are unsupported");
+        const bool explicit_specialization = definition.parameters.empty();
         status = consume();
         if (!succeeded(status)) return status;
-        if (!at(token_kind::kw_struct) && !at(token_kind::kw_class))
-            return fail(parser_v2_failure_kind::unsupported, "Only record templates are supported");
+        const bool alias_template = at(token_kind::kw_using);
+        if ((!alias_template && !at(token_kind::kw_struct) && !at(token_kind::kw_class)) ||
+            (alias_template && explicit_specialization))
+            return fail(parser_v2_failure_kind::unsupported, "Expected a record or alias template");
         definition.tokens.push_back(*current());
         status = consume();
         if (!succeeded(status)) return status;
@@ -312,43 +313,61 @@ server_status header_parser_v2::parse_template(identity_ref scope) noexcept {
         definition.tokens.push_back(*current());
         status = identities.resolve(scope, name, identity_kind::type, definition.identity);
         if (!succeeded(status)) return status;
-        if (G.find_type(definition.identity) || templates->array_aliases.contains(definition.identity.value()))
+        if (G.find_type(definition.identity) || templates->derived_aliases.contains(definition.identity.value()))
             return fail(parser_v2_failure_kind::semantic, "Template conflicts with a concrete type or alias");
         status = consume();
         if (!succeeded(status)) return status;
-        if (at(token_kind::colon)) {
-            // Resolve base template arguments when replaying the specialization.
-            do {
-                if (input.finished() || current() == nullptr || at(token_kind::semicolon) ||
-                    definition.tokens.size() >= 1000000)
-                    return fail(parser_v2_failure_kind::syntax, "Incomplete template base list");
+        if (alias_template) {
+            while (current() && !at(token_kind::semicolon)) {
+                if (definition.tokens.size() >= 1000000)
+                    return fail(parser_v2_failure_kind::unsupported, "Template token limit exceeded");
                 definition.tokens.push_back(*current());
                 status = consume();
                 if (!succeeded(status)) return status;
-            } while (!at(token_kind::l_brace));
+            }
+        } else {
+            if (explicit_specialization) {
+                if (!at(token_kind::less))
+                    return fail(parser_v2_failure_kind::syntax, "Expected arguments for explicit specialization");
+                resolved_type ignored;
+                status = instantiate_template(definition.identity, ignored, scope, true);
+                if (!succeeded(status)) return status;
+            }
+            if (at(token_kind::colon)) {
+                // Resolve base template arguments when replaying the specialization.
+                do {
+                    if (input.finished() || current() == nullptr || at(token_kind::semicolon) ||
+                        definition.tokens.size() >= 1000000)
+                        return fail(parser_v2_failure_kind::syntax, "Incomplete template base list");
+                    definition.tokens.push_back(*current());
+                    status = consume();
+                    if (!succeeded(status)) return status;
+                } while (!at(token_kind::l_brace));
+            }
+            if (!at(token_kind::l_brace))
+                return fail(parser_v2_failure_kind::unsupported, "Template requires a record body");
+            std::size_t braces = 0;
+            do {
+                const auto* token = current();
+                if (!token) return fail(parser_v2_failure_kind::syntax, "Unterminated template record");
+                braces += token->kind == token_kind::l_brace;
+                if (token->kind == token_kind::r_brace) --braces;
+                // Keep the supported template grammar explicit rather than silently
+                // accepting packs, constraints or dependent declaration forms.
+                if (token->kind == token_kind::kw_template)
+                    return fail(parser_v2_failure_kind::unsupported, "Nested template declarations are unsupported");
+                definition.tokens.push_back(*token);
+                if (definition.tokens.size() > 1000000)
+                    return fail(parser_v2_failure_kind::unsupported, "Template token limit exceeded");
+                status = consume();
+                if (!succeeded(status)) return status;
+            } while (braces);
         }
-        if (!at(token_kind::l_brace))
-            return fail(parser_v2_failure_kind::unsupported, "Template requires a record body");
-        std::size_t braces = 0;
-        do {
-            const auto* token = current();
-            if (!token) return fail(parser_v2_failure_kind::syntax, "Unterminated template record");
-            braces += token->kind == token_kind::l_brace;
-            if (token->kind == token_kind::r_brace) --braces;
-            // Keep the supported template grammar explicit rather than silently
-            // accepting packs, constraints or dependent declaration forms.
-            if (token->kind == token_kind::kw_template)
-                return fail(parser_v2_failure_kind::unsupported, "Nested template declarations are unsupported");
-            definition.tokens.push_back(*token);
-            if (definition.tokens.size() > 1000000)
-                return fail(parser_v2_failure_kind::unsupported, "Template token limit exceeded");
-            status = consume();
-            if (!succeeded(status)) return status;
-        } while (braces);
         if (!at(token_kind::semicolon))
-            return fail(parser_v2_failure_kind::syntax, "Expected ';' after template record");
+            return fail(parser_v2_failure_kind::syntax, "Expected ';' after template declaration");
         definition.tokens.push_back(*current());
-        for (const auto& previous : templates->records) {
+        auto& definitions = explicit_specialization ? templates->explicit_specializations : templates->records;
+        for (const auto& previous : definitions) {
             if (previous.identity != definition.identity) continue;
             if (previous.root == definition.root)
                 return fail(parser_v2_failure_kind::semantic, "Duplicate template definition in one Header root");
@@ -369,23 +388,30 @@ server_status header_parser_v2::parse_template(identity_ref scope) noexcept {
             if (!same) return fail(parser_v2_failure_kind::semantic, "Conflicting template definitions across Header roots");
             return consume();
         }
-        templates->records.push_back(std::move(definition));
+        if (explicit_specialization && G.find_type(definition.identity))
+            return fail(parser_v2_failure_kind::semantic, "Explicit specialization follows instantiation");
+        definitions.push_back(std::move(definition));
         return consume();
     } catch (...) { return server_status::io_error; }
 }
 
-server_status header_parser_v2::instantiate_template(identity_ref& identity, resolved_type& output, identity_ref argument_scope) noexcept {
+server_status header_parser_v2::instantiate_template(identity_ref& identity, resolved_type& output,
+    identity_ref argument_scope, bool resolve_only) noexcept {
     try {
         const record_template* definition = nullptr;
         for (const auto& candidate : templates->records)
             if (candidate.identity == identity) definition = &candidate;
         if (!definition)
-            return fail(parser_v2_failure_kind::semantic, "Type is not a visible record template");
+            return fail(parser_v2_failure_kind::semantic, "Type is not a visible template");
+        const auto is_alias = definition->tokens.front().kind == token_kind::kw_using;
+        if (is_alias && resolve_only)
+            return fail(parser_v2_failure_kind::unsupported, "Alias templates do not have explicit specializations");
         if (template_replays.size() >= 64)
             return fail(parser_v2_failure_kind::unsupported, "Template instantiation depth exceeded");
         template_replay replay;
         std::vector<std::int64_t> integers;
-        std::string key(input.semantic_strings().get(definition->tokens[1].identifier));
+        const auto template_name = definition->tokens[1].identifier;
+        std::string key(input.semantic_strings().get(template_name));
         key += '<';
         auto status = consume();
         if (!succeeded(status)) return status;
@@ -425,11 +451,21 @@ server_status header_parser_v2::instantiate_template(identity_ref& identity, res
         if (!succeeded(status)) return status;
         status = identities.resolve(definition->scope, specialization, identity_kind::type, identity);
         if (!succeeded(status)) return status;
-        if (G.find_type(identity)) return resolve_named_type(identity, output);
+        if (resolve_only) return server_status::success;
+        if (G.find_type(identity) || templates->derived_aliases.contains(identity.value()))
+            return resolve_named_type(identity, output);
+        for (const auto& specialization_definition : templates->explicit_specializations) {
+            if (specialization_definition.identity == identity) {
+                definition = &specialization_definition;
+                replay.types.clear();
+                integers.clear();
+                break;
+            }
+        }
         for (std::size_t i = 0; i < definition->tokens.size(); ++i) {
             auto token = definition->tokens[i];
             if (i == 1) token.identifier = specialization;
-            else if (token.kind == token_kind::identifier && token.identifier == definition->tokens[1].identifier &&
+            else if (token.kind == token_kind::identifier && token.identifier == template_name &&
                 (i + 1 == definition->tokens.size() || definition->tokens[i + 1].kind != token_kind::less))
                 token.identifier = specialization; // injected class name, including constructors
             if (token.kind == token_kind::identifier) {
@@ -468,7 +504,8 @@ server_status header_parser_v2::instantiate_template(identity_ref& identity, res
                 break;
             }
         }
-        status = parse_record(definition->scope, definition->index_member, index_origin);
+        status = is_alias ? parse_using(definition->scope)
+                          : parse_record(definition->scope, definition->index_member, index_origin);
         if (!succeeded(status)) return status;
         if (template_replays.back().cursor != template_replays.back().tokens.size())
             return fail(parser_v2_failure_kind::syntax, "Unexpected tokens after instantiated record");

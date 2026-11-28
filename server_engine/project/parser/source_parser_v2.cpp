@@ -465,7 +465,6 @@ public:
         buffered = {};
         has_buffered = false;
         steps.clear();
-        const auto first_object = G.object_count();
         auto status = sources.begin_root(root);
         if (!succeeded(status)) return status;
 #ifdef CW_SOURCE_MODEL_DIRECT_V2
@@ -500,11 +499,6 @@ public:
         const auto committed = flush_constructions();
         if (!succeeded(committed)) return committed;
         if (!succeeded(status)) return status;
-        if (templates != nullptr) {
-            status = apply_header_relative_bindings(templates->relative_bindings, strings,
-                G, sources, first_object, failure);
-            if (!succeeded(status)) return status;
-        }
         const auto ended = sources.end_root();
 #ifdef CW_SOURCE_LOCALITY_AUDIT
         if (succeeded(ended)) (void)source_locality01::capture.add({'E', 0, root.value()});
@@ -718,6 +712,7 @@ private:
     [[nodiscard]] server_status commit_construction(
         const source_construction& construction,
         bool& replaced, link_handle& link) noexcept {
+        CW_SOURCE_PROFILE(commit);
         replaced = false;
         link = {};
         if (!construction.producer.file || !construction.producer.who ||
@@ -1030,8 +1025,10 @@ private:
                 return status;
             }
             type_handle specialized;
-            if (!G.named(result, specialized)) return fail(parser_failure_kind::semantic, "Invalid Source template specialization");
-            return dependency(G.identity(specialized));
+            if (G.named(result, specialized)) return dependency(G.identity(specialized));
+            derived_type_record alias;
+            if (G.derived(result, alias)) return server_status::success;
+            return fail(parser_failure_kind::semantic, "Invalid Source template specialization");
         } catch (...) { return server_status::io_error; }
     }
 
@@ -1098,8 +1095,8 @@ private:
             return instantiate_template_type(template_tokens, scope_id, result);
         }
         if (templates && type_id) {
-            const auto alias = templates->array_aliases.find(type_id.value());
-            if (alias != templates->array_aliases.end()) {
+            const auto alias = templates->derived_aliases.find(type_id.value());
+            if (alias != templates->derived_aliases.end()) {
                 result = alias->second;
                 return server_status::success;
             }
@@ -2192,7 +2189,7 @@ private:
     // read_endpoint leaves semantic WHO/type and local steps; it does not
     // create a global endpoint path or commit an initialization/link.
     [[nodiscard]] server_status canonicalize_endpoint(endpoint& output) noexcept {
-    CW_SOURCE_PROFILE(endpoints);
+        CW_SOURCE_PROFILE(canonicalize);
         const auto& steps = output.path;
         if (steps.size() == 1 && steps.front().kind == endpoint_path_step_kind::member) {
             output.ref = {output.unit.who, endpoint_ref::from_raw(
@@ -2365,30 +2362,11 @@ private:
         derived_type_record target;
         if (!G.derived(strip_cv(G, pointer), target) || target.kind != derived_type_kind::pointer)
             return fail(parser_failure_kind::semantic, "Address assignment requires a pointer target");
-        type_handle from, to;
-        // Const removal is never an implicit pointer conversion.
-        if (source.type != strip_cv(G, source.type) || !G.named(source.type, from) ||
-            !G.named(strip_cv(G, target.child), to))
-            return fail(parser_failure_kind::semantic, "Pointer address types differ");
-        std::vector<endpoint_path_step> path, selected;
-        unsigned matches = 0;
-        const auto search = [&](auto&& self, type_handle record, bool accessible, unsigned depth) -> void {
-            if (depth >= 128 || matches > 1) return;
-            if (record == to) { ++matches; if (accessible) selected = path; else selected.clear(); return; }
-            const auto bases = G.bases(record);
-            for (std::size_t i = 0; i < bases.size(); ++i) {
-                path.push_back({i, endpoint_path_step_kind::base, {}});
-                self(self, G.find_type(bases[i].type), accessible && bases[i].access == graph_member_access::public_access, depth + 1);
-                path.pop_back();
-            }
-        };
-        try { search(search, from, true, 0); }
-        catch (...) { return server_status::io_error; }
-        if (matches != 1 || selected.empty() || source.path.size() + selected.size() > 128)
-            return fail(parser_failure_kind::semantic, "Pointer base conversion is absent, inaccessible or ambiguous");
-        try { source.path.insert(source.path.end(), selected.begin(), selected.end()); }
-        catch (...) { return server_status::io_error; }
-        source.type = G.named(to);
+        try {
+            if (!append_public_base_path(G, source.type, target.child, source.path))
+                return fail(parser_failure_kind::semantic, "Pointer base conversion is absent, inaccessible or ambiguous");
+        } catch (...) { return server_status::io_error; }
+        source.type = strip_cv(G, target.child);
         return server_status::success;
     }
 
@@ -2818,15 +2796,26 @@ server_status parse_source_roots_v2(
         decoded.ready() ? &decoded : nullptr, templates};
     // Canonical one-pass Source binding: one G, direct commitments.
     // Undeclared forward references fail when encountered.
+    std::vector<header_binding_root_range> binding_roots;
     for (std::size_t i = 0; i < frontend_root_count; ++i) {
         const file_id root{static_cast<std::uint32_t>(i + 1)};
         if (files.kind(root) != file_kind::source) continue;
         if (telemetry) ++telemetry->source_root_count;
+        const auto first_object = G.object_count();
         const auto status = parser.parse(root);
         if (!succeeded(status)) return status;
+        try { binding_roots.push_back({root, first_object, G.object_count()}); }
+        catch (...) { return server_status::io_error; }
     }
     const auto externs_valid = parser.validate_externs();
     if (!succeeded(externs_valid)) return externs_valid;
+    // Prepare once against the final type domain, then apply to the objects
+    // owned by each original root. No Source statements are replayed.
+    if (templates != nullptr) {
+        const auto bound = apply_header_relative_bindings(templates->relative_bindings,
+            strings, G, sources, G.object_count(), failure, binding_roots);
+        if (!succeeded(bound)) return bound;
+    }
     if (telemetry) {
         parser.export_input_profile(*telemetry);
         if (decoded.ready())

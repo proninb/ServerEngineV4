@@ -1,6 +1,7 @@
 #include "../construction/publish_source_profile.hpp"
 #include "source_map.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -954,6 +955,81 @@ server_status source_map::end_root() noexcept {
     root_initialization_seen.clear();
 
     return server_status::success;
+}
+
+server_status source_map::merge_deferred_links(const source_map& staged) noexcept {
+    if (this == &staged || active_root || finalized_value ||
+        staged.active_root || staged.finalized_value ||
+        !staged.dependencies.empty() || !staged.initialization_targets.empty() ||
+        staged.contributions.size() > max_index - contributions.size()) {
+        return server_status::project_configuration_invalid;
+    }
+    try {
+        for (std::size_t i = 0; i < staged.completed_roots.size(); ++i) {
+            if (staged.completed_roots[i] &&
+                (i >= completed_roots.size() || !completed_roots[i]))
+                return server_status::project_configuration_invalid;
+        }
+        for (const auto& entry : staged.contributions) {
+            if (!entry.file || entry.data.kind() != source_data_kind::link || !entry.data)
+                return server_status::project_configuration_invalid;
+        }
+        if (staged.contributions.empty()) return server_status::success;
+
+        // Preserve the original physical contribution order (Header roots
+        // may precede Source roots with smaller file IDs). Empty roots must
+        // precede a nonempty range starting at the same position.
+        std::vector<std::size_t> order;
+        order.reserve(completed_roots.size());
+        for (std::size_t i = 0; i < completed_roots.size(); ++i)
+            if (completed_roots[i]) order.push_back(i);
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            const auto x = root_ranges[a], y = root_ranges[b];
+            if (x.begin != y.begin) return x.begin < y.begin;
+            if (x.count != y.count) return x.count < y.count;
+            return a < b;
+        });
+
+        auto ranges = root_ranges;
+        auto physical = file_ranges;
+        if (physical.size() < staged.file_ranges.size())
+            physical.resize(staged.file_ranges.size());
+        for (std::size_t i = 0; i < staged.file_ranges.size(); ++i) {
+            if (staged.file_ranges[i].count > max_index - physical[i].count)
+                return server_status::io_error;
+            physical[i].count += staged.file_ranges[i].count;
+        }
+        std::vector<source_contribution_record> merged;
+        merged.reserve(contributions.size() + staged.contributions.size());
+        std::size_t consumed = 0, appended = 0;
+        for (const auto index : order) {
+            const auto old = root_ranges[index];
+            if (old.begin != consumed || old.count > contributions.size() - consumed)
+                return server_status::project_artifact_invalid;
+            const auto begin = static_cast<std::uint32_t>(merged.size());
+            merged.insert(merged.end(), contributions.begin() + old.begin,
+                contributions.begin() + old.begin + old.count);
+            consumed += old.count;
+            if (index < staged.completed_roots.size() && staged.completed_roots[index]) {
+                const auto extra = staged.root_ranges[index];
+                if (extra.begin > staged.contributions.size() ||
+                    extra.count > staged.contributions.size() - extra.begin)
+                    return server_status::project_artifact_invalid;
+                merged.insert(merged.end(), staged.contributions.begin() + extra.begin,
+                    staged.contributions.begin() + extra.begin + extra.count);
+                appended += extra.count;
+            }
+            ranges[index] = {begin, static_cast<std::uint32_t>(merged.size() - begin)};
+        }
+        if (consumed != contributions.size() || appended != staged.contributions.size())
+            return server_status::project_artifact_invalid;
+
+        contributions.swap(merged);
+        root_ranges.swap(ranges);
+        file_ranges.swap(physical);
+        return server_status::success;
+    }
+    catch (...) { return server_status::io_error; }
 }
 
 server_status source_map::finalize(

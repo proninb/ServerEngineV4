@@ -1067,6 +1067,22 @@ server_response server::execute(
                 result.diagnostics);
         break;
 
+    case server_request_kind::step:
+        result.status = step_project(result.operation, result.diagnostics);
+        break;
+
+    case server_request_kind::run_tasks:
+        result.status = run_project_tasks(result.operation, result.diagnostics, true);
+        break;
+
+    case server_request_kind::kill_tasks:
+        result.status = kill_tasks(result.operation, result.diagnostics);
+        break;
+
+    case server_request_kind::run_task:
+        result.status = run_project_tasks(result.operation, result.diagnostics, false, request.name);
+        break;
+
     case server_request_kind::kill_task:
         result.status = kill_task(request.name, result.operation, result.diagnostics);
         break;
@@ -1476,35 +1492,7 @@ server_status server::load(
         return status;
     }
 
-    const auto configured =
-        load_resident_project_configuration(
-            *candidate,
-            operation,
-            diagnostics);
-
-    if (!succeeded(configured)) {
-        candidate.reset();
-        context.project.reset();
-        set_project_state(project_state::unloaded);
-        return configured;
-    }
-
-    context.project =
-        std::move(candidate);
-
-    std::string table_error;
-    if (!task_system_table.create(context.project->tasks(), table_error)) {
-        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
-            .detail("System Task SHM initialization failed: " + table_error).build());
-        context.project.reset();
-        set_project_state(project_state::unloaded);
-        return server_status::project_runtime_failed;
-    }
-    task_manager.set_system_table(&task_system_table);
-    set_project_state(project_state::loaded);
-    context.project->configure_link_queries(context.configuration.settings.link_query_index);
-
-    return server_status::success;
+    return activate_project(std::move(candidate), operation, diagnostics);
 }
 
 server_status server::publish(
@@ -1544,35 +1532,7 @@ server_status server::publish(
         return status;
     }
 
-    const auto configured =
-        load_resident_project_configuration(
-            *candidate,
-            operation,
-            diagnostics);
-
-    if (!succeeded(configured)) {
-        candidate.reset();
-        context.project.reset();
-        set_project_state(project_state::unloaded);
-        return configured;
-    }
-
-    context.project =
-        std::move(candidate);
-
-    std::string table_error;
-    if (!task_system_table.create(context.project->tasks(), table_error)) {
-        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
-            .detail("System Task SHM initialization failed: " + table_error).build());
-        context.project.reset();
-        set_project_state(project_state::unloaded);
-        return server_status::project_runtime_failed;
-    }
-    task_manager.set_system_table(&task_system_table);
-    set_project_state(project_state::loaded);
-    context.project->configure_link_queries(context.configuration.settings.link_query_index);
-
-    return server_status::success;
+    return activate_project(std::move(candidate), operation, diagnostics);
 }
 
 server_status server::build(
@@ -1612,35 +1572,7 @@ server_status server::build(
         return status;
     }
 
-    const auto configured =
-        load_resident_project_configuration(
-            *candidate,
-            operation,
-            diagnostics);
-
-    if (!succeeded(configured)) {
-        candidate.reset();
-        context.project.reset();
-        set_project_state(project_state::unloaded);
-        return configured;
-    }
-
-    context.project =
-        std::move(candidate);
-
-    std::string table_error;
-    if (!task_system_table.create(context.project->tasks(), table_error)) {
-        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
-            .detail("System Task SHM initialization failed: " + table_error).build());
-        context.project.reset();
-        set_project_state(project_state::unloaded);
-        return server_status::project_runtime_failed;
-    }
-    task_manager.set_system_table(&task_system_table);
-    set_project_state(project_state::loaded);
-    context.project->configure_link_queries(context.configuration.settings.link_query_index);
-
-    return server_status::success;
+    return activate_project(std::move(candidate), operation, diagnostics);
 }
 
 server_status server::rebuild(
@@ -1680,34 +1612,60 @@ server_status server::rebuild(
         return status;
     }
 
-    const auto configured =
-        load_resident_project_configuration(
-            *candidate,
-            operation,
-            diagnostics);
+    return activate_project(std::move(candidate), operation, diagnostics);
+}
 
-    if (!succeeded(configured)) {
-        candidate.reset();
-        context.project.reset();
-        set_project_state(project_state::unloaded);
-        return configured;
+server_status server::activate_project(
+    std::unique_ptr<project> candidate,
+    operation_id operation,
+    diagnostic_collection& diagnostics) {
+
+    const auto configured = load_resident_project_configuration(*candidate, operation, diagnostics);
+    if (!succeeded(configured)) return configured;
+
+    std::shared_ptr<void> catalog_mapping;
+    if (!candidate->tasks().tasks.empty()) {
+        const auto& shm = candidate->shm();
+        const auto name = shm.name();
+        if (!shm.valid() || name.empty() || name.size() > sizeof(task_runtime::shm_attachment{}.name)) {
+            diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+                .detail("Task SHM name/address unavailable").build());
+            return server_status::project_runtime_failed;
+        }
+        std::vector<std::byte> catalog;
+        if (!build_task_variable_catalog(candidate->compiled(), candidate->runtime_bindings(), shm.bytes(), catalog)) {
+            diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+                .detail("Could not prepare the Task variable catalog").build());
+            return server_status::project_runtime_failed;
+        }
+        std::wstring catalog_name(name.begin(), name.end());
+        catalog_name.append(task_runtime::variable_catalog_suffix.begin(), task_runtime::variable_catalog_suffix.end());
+        const std::uint64_t catalog_size = catalog.size();
+        const auto handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+            static_cast<DWORD>(catalog_size >> 32), static_cast<DWORD>(catalog_size), catalog_name.c_str());
+        const bool exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        catalog_mapping = std::shared_ptr<void>(handle, [](void* value) { if (value) CloseHandle(value); });
+        auto* view = handle && !exists ? MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, catalog.size()) : nullptr;
+        if (!view) {
+            diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+                .detail("Could not publish the Task variable catalog").build());
+            return server_status::project_runtime_failed;
+        }
+        std::memcpy(view, catalog.data(), catalog.size());
+        UnmapViewOfFile(view);
     }
-
-    context.project =
-        std::move(candidate);
-
     std::string table_error;
-    if (!task_system_table.create(context.project->tasks(), table_error)) {
+    if (!task_system_table.create(candidate->tasks(), table_error)) {
         diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
             .detail("System Task SHM initialization failed: " + table_error).build());
-        context.project.reset();
-        set_project_state(project_state::unloaded);
         return server_status::project_runtime_failed;
     }
-    task_manager.set_system_table(&task_system_table);
-    set_project_state(project_state::loaded);
-    context.project->configure_link_queries(context.configuration.settings.link_query_index);
 
+    task_variable_catalog = std::move(catalog_mapping);
+    task_manager.set_system_table(&task_system_table);
+    context.project = std::move(candidate);
+    context.project->configure_link_queries(context.configuration.settings.link_query_index);
+    set_project_state(project_state::loaded);
     return server_status::success;
 }
 
@@ -2520,6 +2478,13 @@ server_status server::run_project(
     operation_id operation,
     diagnostic_collection& diagnostics) {
 
+    return run_project_tasks(operation, diagnostics, false);
+}
+
+server_status server::run_project_tasks(
+    operation_id operation, diagnostic_collection& diagnostics,
+    bool start_all, std::string_view selected) {
+
     if (!context.project) {
         diagnostics.emit(
             diagnostic(
@@ -2531,8 +2496,11 @@ server_status server::run_project(
         return server_status::project_not_loaded;
     }
 
-    if (!project_state_can_run(
-            project_state_value)) {
+    std::unique_lock<std::mutex> scheduler_lock(scheduler_mutex, std::defer_lock);
+    if (scheduler_thread_enabled) scheduler_lock.lock();
+    const bool task_control = start_all || !selected.empty();
+    const bool already_running = project_state_value == project_state::run;
+    if (!project_state_can_run(project_state_value) && !(task_control && already_running)) {
 
         diagnostics.emit(
             diagnostic(
@@ -2544,57 +2512,45 @@ server_status server::run_project(
         return server_status::runtime_state_invalid;
     }
 
-    std::unique_lock<std::mutex> scheduler_lock(scheduler_mutex, std::defer_lock);
-    if (scheduler_thread_enabled) scheduler_lock.lock();
     if (task_runtime_failed) {
         diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
             .detail("Task failure requires UNLOAD").build());
         return server_status::project_runtime_failed;
     }
-    if (project_state_value == project_state::loaded ||
+    const auto& config = context.project->tasks();
+    if (task_control && config.tasks.empty()) {
+        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+            .detail("No Tasks configured").build());
+        return server_status::runtime_state_invalid;
+    }
+    const bool keep_manager = task_control && task_manager.active();
+    if (keep_manager) {
+        std::string error;
+        std::size_t index = 0;
+        const bool started = start_all ? task_manager.restart_stopped(error)
+            : task_manager.restart_one(std::string(selected), index, error);
+        if (!started) {
+            diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation).detail(error).build());
+            return server_status::runtime_state_invalid;
+        }
+        next_task_tick = std::chrono::steady_clock::now();
+        scheduler_resync_requested = true;
+        if (already_running || (!start_all && project_state_value == project_state::freeze))
+            return server_status::success;
+    } else if (project_state_value == project_state::loaded ||
         project_state_value == project_state::stopped) {
         runtime_tick = 0;
         model_cycle = 0;
         const auto& shm = context.project->shm();
-        const auto& config = context.project->tasks();
         if (!config.tasks.empty()) {
             const auto name = shm.name();
-            if (!shm.valid() || name.empty() || name.size() > 128) {
-                diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
-                    .detail("Task SHM name/address unavailable").build());
-                return server_status::project_runtime_failed;
-            }
             task_runtime::shm_attachment attachment{};
             attachment.size = static_cast<std::uint64_t>(shm.size());
             attachment.address = static_cast<std::uint64_t>(shm.address());
             std::memcpy(attachment.name, name.data(), name.size());
-            std::vector<std::byte> catalog;
-            if (!build_task_variable_catalog(context.project->compiled(), context.project->runtime_bindings(),
-                    shm.bytes(), catalog)) {
-                diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
-                    .detail("Could not prepare the Task variable catalog").build());
-                return server_status::project_runtime_failed;
-            }
-            task_variable_catalog.reset();
-            std::wstring catalog_name(name.begin(), name.end());
-            catalog_name.append(task_runtime::variable_catalog_suffix.begin(), task_runtime::variable_catalog_suffix.end());
-            const std::uint64_t catalog_size = catalog.size();
-            const auto handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                static_cast<DWORD>(catalog_size >> 32), static_cast<DWORD>(catalog_size), catalog_name.c_str());
-            const bool exists = GetLastError() == ERROR_ALREADY_EXISTS;
-            std::shared_ptr<void> owner(handle, [](void* value) { if (value) CloseHandle(value); });
-            auto* view = handle && !exists ? MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, catalog.size()) : nullptr;
-            if (!view) {
-                diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
-                    .detail("Could not publish the Task variable catalog").build());
-                return server_status::project_runtime_failed;
-            }
-            std::memcpy(view, catalog.data(), catalog.size());
-            UnmapViewOfFile(view);
-            task_variable_catalog = std::move(owner);
             std::string error;
             if (!task_manager.start(config, context.project->path().parent_path(),
-                    5000, attachment, error)) {
+                    5000, attachment, error, selected)) {
                 diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
                     .detail("Task startup failed: " + error).build());
                 return server_status::project_runtime_failed;
@@ -2606,7 +2562,10 @@ server_status server::run_project(
     scheduler_project_period_us = config_timing.period_ms
         ? config_timing.period_ms * 1000 : scheduler_default_period_us;
     task_system_table.set_period_us(scheduler_project_period_us);
-    task_system_table.on_run(project_state_value != project_state::freeze);
+    if (keep_manager && project_state_value == project_state::stopped)
+        task_system_table.resume_after_all_killed();
+    else
+        task_system_table.on_run(project_state_value != project_state::freeze);
     // Task workloads always use the dedicated scheduler so KILL_TASK can
     // preempt a hung TASKMAIN. Empty Task configs retain previous behavior.
     const char* requested_thread = std::getenv("TASK_SCHEDULER_THREAD");
@@ -2667,6 +2626,70 @@ server_status server::freeze_project(
     set_project_state(project_state::freeze);
     task_system_table.on_pause();
 
+    return server_status::success;
+}
+
+server_status server::step_project(operation_id operation, diagnostic_collection& diagnostics) {
+    std::unique_lock<std::mutex> lock(scheduler_mutex);
+    if (!context.project) return server_status::project_not_loaded;
+    if (project_state_value != project_state::freeze || task_runtime_failed) {
+        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+            .detail("STEP requires a healthy Project in FREEZE").build());
+        return server_status::runtime_state_invalid;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    ++runtime_tick;
+    const auto cycle = ++model_cycle;
+    std::string error;
+    if (task_manager.active() &&
+        !task_manager.tick(cycle, false, error, task_runtime::manager::tick_wait::indefinite)) {
+        task_runtime_failed = true;
+        scheduler_dedicated_active = false;
+        task_manager.terminate();
+        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+            .detail("STEP failed: " + error).build());
+        return server_status::project_runtime_failed;
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    task_system_table.cycle_completed(cycle, static_cast<std::uint64_t>(elapsed), 0, 0,
+        false, task_manager.take_manual_kill());
+    if (task_system_table.stop_pending()) {
+        task_runtime_failed = !task_manager.terminate();
+        scheduler_dedicated_active = false;
+        task_system_table.on_stop(static_cast<std::uint32_t>(project_state::stopped));
+        set_project_state(task_runtime_failed ? project_state::freeze : project_state::stopped);
+        if (task_runtime_failed) return server_status::project_runtime_failed;
+    }
+    return server_status::success;
+}
+
+server_status server::kill_tasks(operation_id operation, diagnostic_collection& diagnostics) {
+    if (!context.project) return server_status::project_not_loaded;
+
+    // Signal children before taking the scheduler lock, as with KILL_TASK.
+    for (const auto& task : context.project->tasks().tasks) {
+        if (!task.enabled) continue;
+        std::size_t index = 0;
+        std::string ignored;
+        (void)task_manager.request_kill(task.id, index, ignored);
+    }
+    std::unique_lock<std::mutex> lock(scheduler_mutex);
+    if (project_state_value == project_state::loaded || project_state_value == project_state::stopped)
+        return server_status::success;
+    scheduler_dedicated_active = false;
+    scheduler_realtime_active = false;
+    if (!task_manager.terminate()) {
+        task_runtime_failed = true;
+        set_project_state(project_state::freeze);
+        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+            .detail("KILL_TASKS cleanup pending; Project SHM retained").build());
+        return server_status::project_runtime_failed;
+    }
+    task_system_table.on_stop(static_cast<std::uint32_t>(project_state::stopped));
+    set_project_state(project_state::stopped);
+    scheduler_cv.notify_all();
     return server_status::success;
 }
 

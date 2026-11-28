@@ -5,6 +5,7 @@
 
 #include "../graph/construction_semantics.hpp"
 #include "../graph/constructor_member_lookup.hpp"
+#include "../graph/indexed_record.hpp"
 
 #include <limits>
 #ifdef CW_HEADER_V2_SEMANTIC_PROFILE
@@ -118,7 +119,7 @@ header_parser_v2::header_parser_v2(
 }
 
 server_status header_parser_v2::record_dependency(identity_ref identity) noexcept {
-    if (templates->array_aliases.contains(identity.value())) return server_status::success;
+    if (templates->derived_aliases.contains(identity.value())) return server_status::success;
     auto status = input.record_reuse(semantic_preprocessor_v2::reuse_event::dependency,
         current() != nullptr ? current()->file : file_id{}, identity.value());
     return succeeded(status) ? provenance->add_dependency(identity) : status;
@@ -349,8 +350,8 @@ server_status header_parser_v2::resolve_named_type(
             "Header Parser V2 named type is unknown");
     }
 
-    if (const auto alias = templates->array_aliases.find(identity.value());
-        alias != templates->array_aliases.end()) {
+    if (const auto alias = templates->derived_aliases.find(identity.value());
+        alias != templates->derived_aliases.end()) {
         output.type = alias->second;
         output.complete = true;
         return server_status::success;
@@ -1522,8 +1523,29 @@ server_status header_parser_v2::parse_aggregate_elements(
     derived_type_record array;
     const bool is_array = G.derived(target, array) && array.kind == derived_type_kind::bounded_array;
     const bool designated = at(token_kind::dot);
+    auto fields = is_record ? G.members(record) : std::span<const member_record>{};
+    bool indexed_base = false;
+    if (is_record && !designated && entry->bases.count == 1 && fields.empty()) {
+        indexed_record_path path;
+        if (find_indexed_record(record,
+                [&](type_handle item, type_entry& value) {
+                    const auto* current = G.find(item);
+                    if (!current) return false;
+                    value = *current;
+                    return true;
+                },
+                [&](type_handle item, std::size_t local, std::size_t) {
+                    return G.find_type(G.bases(item)[local].type);
+                }, path) && path.depth == 1) {
+            const auto* owner = G.find(path.owner);
+            if (owner->bases.count == 0 && owner->members.count == 1) {
+                fields = G.members(path.owner);
+                indexed_base = true;
+            }
+        }
+    }
     if ((!is_record && !is_array) || (designated && !is_record) ||
-        (is_record && !designated && entry->bases.count != 0 &&
+        (is_record && !designated && entry->bases.count != 0 && !indexed_base &&
          !(entry->index_member_slot() == 1 && entry->members.count == 1))) {
         return fail(parser_v2_failure_kind::unsupported,
             "Unsupported target for aggregate member initializer");
@@ -1556,7 +1578,6 @@ server_status header_parser_v2::parse_aggregate_elements(
                 if (!succeeded(status)) return status;
             }
             else {
-                const auto fields = G.members(record);
                 if (next_index >= fields.size())
                     return fail(parser_v2_failure_kind::semantic, "Too many record initializers");
                 const auto* member = &fields[static_cast<std::size_t>(next_index++)];
@@ -1590,6 +1611,11 @@ server_status header_parser_v2::parse_aggregate_elements(
                  reference.kind == derived_type_kind::rvalue_reference)) {
                 status = parse_relative_aggregate_referent(operation.referent);
             }
+            else if (reference.kind == derived_type_kind::pointer && at(token_kind::ampersand)) {
+                operation.address = true;
+                status = consume();
+                if (succeeded(status)) status = parse_relative_aggregate_referent(operation.referent);
+            }
             else {
                 status = parse_scalar_constant(operation.value);
             }
@@ -1599,6 +1625,7 @@ server_status header_parser_v2::parse_aggregate_elements(
             }
         }
         operation.referent = {};
+        operation.address = false;
         operation.path.pop_back();
         if (!succeeded(status)) return status;
         if (!at(token_kind::comma)) break;
@@ -2563,6 +2590,33 @@ server_status header_parser_v2::apply_nested_operation(
     try { spelling.assign(strings.get(operation.root)); }
     catch (...) { return server_status::io_error; }
 
+    if (operation.referent) {
+        // Reference paths are resolved by the same endpoint decoder as Source
+        // after Header types have been defined. Preserve logical indices here.
+        try {
+            for (const auto& step : operation.path) {
+                if (step.name) {
+                    spelling.push_back('.');
+                    spelling.append(strings.get(step.name));
+                } else {
+                    spelling.push_back('[');
+                    spelling.append(std::to_string(static_cast<std::int64_t>(step.index)));
+                    spelling.push_back(']');
+                }
+            }
+        } catch (...) { return server_status::io_error; }
+        string_id target;
+        const auto status = strings.intern(spelling, target);
+        if (!succeeded(status)) return status;
+        try {
+            templates->relative_bindings.push_back({
+                nested.owner, target, operation.referent,
+                find_static_object(constant_scope, operation.referent), operation.file, operation.source, operation.address});
+        }
+        catch (...) { return server_status::io_error; }
+        return server_status::success;
+    }
+
     for (const auto& step : operation.path) {
         if (step.name) {
             if (type.kind() != type_ref_kind::named) {
@@ -2615,19 +2669,6 @@ server_status header_parser_v2::apply_nested_operation(
             }
             catch (...) { return server_status::io_error; }
         }
-    }
-
-    if (operation.referent) {
-        string_id target;
-        const auto status = strings.intern(spelling, target);
-        if (!succeeded(status)) return status;
-        try {
-            templates->relative_bindings.push_back({
-                nested.owner, target, operation.referent,
-                find_static_object(constant_scope, operation.referent), operation.file, operation.source});
-        }
-        catch (...) { return server_status::io_error; }
-        return server_status::success;
     }
 
     auto normalized = operation.value;
@@ -3054,13 +3095,18 @@ server_status header_parser_v2::parse_constructor(
             else {
                 status = consume();
                 if (!succeeded(status)) return status;
+                const bool negative = at(token_kind::minus);
+                if (negative) {
+                    status = consume();
+                    if (!succeeded(status)) return status;
+                }
                 const auto* index = current();
                 if (index == nullptr || index->kind != token_kind::pp_number ||
                     index->number.kind != prepared_number_kind_v2::unsigned_integer) {
                     return fail(parser_v2_failure_kind::unsupported,
                         "Constructor array index requires a decimal integer literal");
                 }
-                try { path.push_back({{}, index->number.bits}); }
+                try { path.push_back({{}, negative ? std::uint64_t{0} - index->number.bits : index->number.bits}); }
                 catch (...) { return server_status::io_error; }
                 status = consume();
                 if (!succeeded(status)) return status;
@@ -3096,6 +3142,53 @@ server_status header_parser_v2::parse_constructor(
                 templates->relative_bindings.push_back({
                     nested.owner, target_name, value.relative_referent, {}, target_file, target_source, true});
             } catch (...) { return server_status::io_error; }
+            continue;
+        }
+
+        if (!path.empty() && at(token_kind::string_literal)) {
+            const auto root_index = names.find(members, target_name);
+            if (root_index >= members.size())
+                return fail(parser_v2_failure_kind::semantic, "Unknown constructor string target");
+            auto type = members[root_index].type;
+            for (const auto& step : path) {
+                if (step.name) {
+                    type_handle record;
+                    constructor_member_lookup field;
+                    if (!G.named(type, record) || !find_constructor_member(G, record, step.name, field) ||
+                        !field.accessible)
+                        return fail(parser_v2_failure_kind::semantic, "Invalid constructor string target field");
+                    type = field.member.type;
+                } else {
+                    derived_type_record array;
+                    if (!G.derived(type, array) || array.kind != derived_type_kind::bounded_array ||
+                        step.index >= array.payload)
+                        return fail(parser_v2_failure_kind::semantic, "Invalid constructor string target index");
+                    type = array.child;
+                }
+            }
+            derived_type_record array;
+            intrinsic_type element;
+            if (!G.derived(type, array) || array.kind != derived_type_kind::bounded_array ||
+                !G.intrinsic(array.child, element) || element != intrinsic_type::char_type)
+                return fail(parser_v2_failure_kind::semantic, "Constructor string assignment requires a bounded char array");
+            std::vector<std::uint8_t> bytes;
+            status = parse_string_initializer(type, value, bytes);
+            if (!succeeded(status)) return status;
+            status = expect(token_kind::semicolon, "Expected ';' after constructor string assignment");
+            if (!succeeded(status)) return status;
+            for (std::size_t index = 0; index < bytes.size(); ++index) {
+                nested_operation operation;
+                try {
+                    operation.path = path;
+                    operation.path.push_back({{}, index});
+                } catch (...) { return server_status::io_error; }
+                operation.root = target_name;
+                operation.value = narrow_character_default(bytes[index]);
+                operation.file = target_file;
+                operation.source = target_source;
+                status = append_nested_operation(std::move(operation), members, names, nested);
+                if (!succeeded(status)) return status;
+            }
             continue;
         }
 
@@ -3268,8 +3361,8 @@ server_status header_parser_v2::parse_record(
             "Header Parser V2 record identity could not be resolved");
     }
 
-    if (templates->array_aliases.contains(identity.value()))
-        return fail(parser_v2_failure_kind::semantic, "Record conflicts with an array alias");
+    if (templates->derived_aliases.contains(identity.value()))
+        return fail(parser_v2_failure_kind::semantic, "Record conflicts with a derived-type alias");
     for (const auto& definition : templates->records)
         if (definition.identity == identity)
             return fail(parser_v2_failure_kind::semantic, "Concrete record conflicts with a template name");
@@ -3977,8 +4070,8 @@ server_status header_parser_v2::parse_typedef(
     }
 
     type_handle handle;
-    if (templates->array_aliases.contains(identity.value()))
-        return fail(parser_v2_failure_kind::semantic, "Typedef conflicts with an array alias");
+    if (templates->derived_aliases.contains(identity.value()))
+        return fail(parser_v2_failure_kind::semantic, "Typedef conflicts with a derived-type alias");
     status = G.define_intrinsic_alias(identity, intrinsic, handle);
     if (!succeeded(status) || !handle) {
         return fail_at(parser_v2_failure_kind::semantic,
@@ -4165,8 +4258,8 @@ server_status header_parser_v2::parse_enum(identity_ref scope) noexcept {
         for (auto& name : names) name.type = G.intrinsic(underlying);
     }
     type_handle handle;
-    if (templates->array_aliases.contains(identity.value()))
-        return fail(parser_v2_failure_kind::semantic, "Enum conflicts with an array alias");
+    if (templates->derived_aliases.contains(identity.value()))
+        return fail(parser_v2_failure_kind::semantic, "Enum conflicts with a derived-type alias");
     status = G.define_enum(identity, underlying, scoped, fixed, body, names, values, handle);
     if (!succeeded(status)) return fail(parser_v2_failure_kind::semantic, "Enum declaration conflicts with an existing type");
     if (provenance) {

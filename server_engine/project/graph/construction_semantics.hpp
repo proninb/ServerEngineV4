@@ -40,6 +40,37 @@ bool pointer_address_compatible(const Types& types, type_ref target, type_ref so
         qualified_object_compatible(types, d.child, source, true);
 }
 
+inline bool append_public_base_path(const graph& types, type_ref from, type_ref to,
+    std::vector<endpoint_path_step>& output) {
+    derived_type_record qualifier;
+    while (types.derived(to, qualifier) && (qualifier.kind == derived_type_kind::const_qualified ||
+            qualifier.kind == derived_type_kind::volatile_qualified)) to = qualifier.child;
+    type_handle source, target;
+    if (!types.named(from, source) || !types.named(to, target)) return false;
+
+    std::vector<endpoint_path_step> path, selected;
+    unsigned matches = 0;
+    const auto search = [&](auto&& self, type_handle record, bool accessible, unsigned depth) -> void {
+        if (!record || depth >= 128 || matches > 1) return;
+        if (record == target) {
+            ++matches;
+            if (accessible) selected = path;
+            return;
+        }
+        const auto bases = types.bases(record);
+        for (std::size_t i = 0; i < bases.size(); ++i) {
+            path.push_back({i, endpoint_path_step_kind::base, {}});
+            self(self, types.find_type(bases[i].type),
+                accessible && bases[i].access == graph_member_access::public_access, depth + 1);
+            path.pop_back();
+        }
+    };
+    search(search, source, true, 0);
+    if (matches != 1 || selected.empty() || output.size() + selected.size() > 128) return false;
+    output.insert(output.end(), selected.begin(), selected.end());
+    return true;
+}
+
 // String literal backing is an internal narrow-char array, never a persisted
 // process address. Only a pointer to const char may bind to its first byte.
 template<class Types>

@@ -17,6 +17,11 @@
  *   DELETE_IC <ic-path>
  *   LIST_IC
  *   RUN
+ *   STEP
+ *   RUN_TASKS
+ *   KILL_TASKS
+ *   RUN_TASK <name>
+ *   KILL_TASK <name>
  *   FREEZE
  *   SHUTDOWN
  *   EXIT        (alias of SHUTDOWN)
@@ -43,6 +48,16 @@ namespace {
         return static_cast<char>(std::toupper(ch));
     });
     return value;
+}
+
+[[nodiscard]] bool read_project_path(std::istringstream& stream, std::string& path) {
+    std::getline(stream >> std::ws, path);
+    const auto last = path.find_last_not_of(" \t\r");
+    if (last == std::string::npos) return false;
+    path.resize(last + 1);
+    if (path.front() == '"' && path.back() == '"' && path.size() >= 2)
+        path = path.substr(1, path.size() - 2);
+    return !path.empty() && path.find('"') == std::string::npos;
 }
 
 struct parsed_ic_arguments final {
@@ -172,30 +187,24 @@ void server_console::run() {
 
         if (verb == "LOAD") {
             std::string path;
-            std::getline(stream >> std::ws, path);
-
-            if (path.empty()) {
-                std::cout << "LOAD requires a project path\n";
+            if (!read_project_path(stream, path)) {
+                std::cout << "LOAD requires a valid project path\n";
                 continue;
             }
 
             publish({server_request_kind::load, std::move(path)});
         } else if (verb == "PUBLISH") {
             std::string path;
-            std::getline(stream >> std::ws, path);
-
-            if (path.empty()) {
-                std::cout << "PUBLISH requires a project path\n";
+            if (!read_project_path(stream, path)) {
+                std::cout << "PUBLISH requires a valid project path\n";
                 continue;
             }
 
             publish({server_request_kind::publish, std::move(path)});
         } else if (verb == "BUILD") {
             std::string path;
-            std::getline(stream >> std::ws, path);
-
-            if (path.empty()) {
-                std::cout << "BUILD requires a project path\n";
+            if (!read_project_path(stream, path)) {
+                std::cout << "BUILD requires a valid project path\n";
                 continue;
             }
 
@@ -204,10 +213,8 @@ void server_console::run() {
             publish({server_request_kind::unload, {}});
         } else if (verb == "REBUILD") {
             std::string path;
-            std::getline(stream >> std::ws, path);
-
-            if (path.empty()) {
-                std::cout << "REBUILD requires a project path\n";
+            if (!read_project_path(stream, path)) {
+                std::cout << "REBUILD requires a valid project path\n";
                 continue;
             }
 
@@ -274,6 +281,23 @@ void server_console::run() {
                 {},
                 {},
             });
+        } else if (verb == "STEP" || verb == "RUN_TASKS" || verb == "KILL_TASKS") {
+            if (!(stream >> std::ws).eof()) {
+                std::cout << verb << " takes no arguments\n";
+                continue;
+            }
+            const auto kind = verb == "STEP" ? server_request_kind::step :
+                verb == "RUN_TASKS" ? server_request_kind::run_tasks : server_request_kind::kill_tasks;
+            publish({kind, {}});
+        } else if (verb == "RUN_TASK" || verb == "KILL_TASK" || verb == "START_TASK") {
+            server_request request;
+            if (!(stream >> request.name) || !(stream >> std::ws).eof()) {
+                std::cout << verb << " requires one Task name\n";
+                continue;
+            }
+            request.kind = verb == "KILL_TASK" ? server_request_kind::kill_task :
+                verb == "RUN_TASK" ? server_request_kind::run_task : server_request_kind::start_task;
+            publish(std::move(request));
         } else if (verb == "FREEZE") {
             publish({
                 server_request_kind::freeze,

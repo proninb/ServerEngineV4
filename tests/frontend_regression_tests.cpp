@@ -5296,6 +5296,14 @@ void test_header_v2_record_index_attribute(test_state& tests) {
         {"struct [[cw::index(Data)]] Buffer { int Data[3]; };", "Buffer vars; vars[3] = 7;", false},
         {"struct [[cw::index(Data)]] Buffer { int Data; };", "", false},
         {"struct [[cw::index(Missing)]] Buffer { int Data[3]; };", "", false},
+        {"struct Prefix { int unrelated; }; struct [[cw::index(values)]] Storage { int values[4]; }; "
+         "struct Buffer : Prefix, Storage {};", "Buffer vars; vars[0] = 7;", true},
+        {"struct [[cw::index(values)]] A { int values[4]; }; "
+         "struct [[cw::index(data)]] B { int data[4]; }; struct Buffer : A, B {};",
+         "Buffer vars; vars[0] = 7;", false},
+        {"struct [[cw::index(-1, values)]] Base { int values[4]; }; "
+         "struct [[cw::index(2, data)]] Buffer : Base { int data[4]; };",
+         "Buffer vars; vars[2] = 7;", true},
     };
     for (const auto& item : cases) {
         const temporary_source header{"index_attribute_header", item.header};

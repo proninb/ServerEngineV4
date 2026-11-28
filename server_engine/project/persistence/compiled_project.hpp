@@ -10,7 +10,7 @@
 #include "project_artifact.hpp"
 #include "../assign/assign_table.hpp"
 #include "../source/source_map.hpp"
-#include "../graph/graph.hpp"
+#include "../graph/indexed_record.hpp"
 #include "../semantic/identity.hpp"
 #include "../string/string_table.hpp"
 
@@ -536,6 +536,11 @@ public:
                 compiled_project_section::
                     endpoint_path_steps).count);
     }
+
+    [[nodiscard]] bool indexed_array_member(
+        type_ref type, type_ref& array_type,
+        std::size_t& member_offset_index, std::int32_t& lower,
+        indexed_record_path& path) const noexcept;
 
     [[nodiscard]] bool endpoint_path(
         endpoint_path_handle path,

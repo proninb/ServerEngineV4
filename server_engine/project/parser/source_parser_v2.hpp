@@ -8,9 +8,17 @@ namespace cw::server {
 struct header_template_definitions_v2;
 struct header_relative_binding_v2;
 
+// Object slots created by one completed Source root, in parse order.
+struct header_binding_root_range final {
+    file_id root{};
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+
 [[nodiscard]] server_status apply_header_relative_bindings(
     std::span<const header_relative_binding_v2> bindings, const string_table& strings,
-    graph& G, source_map& sources, std::size_t first_object, parser_failure* failure) noexcept;
+    graph& G, source_map& sources, std::size_t first_object, parser_failure* failure,
+    std::span<const header_binding_root_range> roots = {}) noexcept;
 
 // Owns captured Source descriptors and joins on every exit path. Caller keeps
 // source bytes and lexical backing storage alive and immutable until join.

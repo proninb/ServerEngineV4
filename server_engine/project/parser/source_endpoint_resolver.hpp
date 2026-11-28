@@ -1,6 +1,7 @@
 // Read-only Header member resolution. Each instance owns its transition cache;
 // it cannot mutate Graph, intern names/paths, or publish Source Map entries.
 #pragma once
+#include "../graph/indexed_record.hpp"
 #include "../graph/graph.hpp"
 #if defined(CW_SOURCE_TYPE_PREPARE_AB) || defined(CW_SOURCE_TYPE_PREPARE_AUDIT)
 #include "source_type_prepare_policy.hpp"
@@ -194,17 +195,37 @@ public:
         type_handle record;
         bool dereference = false;
         if (record_type(output.type, record, dereference)) {
-            const auto* entry = G.find(record);
-            const auto fields = G.members(record);
-            const auto slot = entry ? entry->index_member_slot() : 0;
-            if (slot != 0 && static_cast<std::size_t>(slot) <= fields.size()) {
-                const auto status = prepare_member(output, record, error);
-                if (!succeeded(status)) return status;
-                type_handle declaring;
-                const auto appended = append_member(output, record, fields[slot - 1].name, declaring, error);
-                if (!succeeded(appended)) return appended;
-                if (array_type(output.type, array)) {
-                    set_array_origin(array.reserved, array_origin(fields[slot - 1].reserved));
+            indexed_record_path path;
+            if (find_indexed_record(record,
+                    [&](type_handle item, type_entry& value) {
+                        const auto* entry = G.find(item);
+                        if (!entry) return false;
+                        value = *entry;
+                        return true;
+                    },
+                    [&](type_handle item, std::size_t local, std::size_t) {
+                        return G.find_type(G.bases(item)[local].type);
+                    }, path)) {
+                const auto* owner = G.find(path.owner);
+                const auto slot = static_cast<std::uint32_t>(owner->index_member_slot() - 1);
+                const auto& field = G.members(path.owner)[slot];
+                if (array_type(field.type, array)) {
+                    const auto status = prepare_member(output, record, error);
+                    if (!succeeded(status)) return status;
+                    if (output.path.size() + path.depth >= 128) {
+                        error = failure::endpoint_depth;
+                        return server_status::project_configuration_invalid;
+                    }
+                    try {
+                        for (std::size_t i = 0; i < path.depth; ++i) {
+                            const auto local = path.base_slots[i] - G.find(record)->bases.begin;
+                            output.path.push_back({local, endpoint_path_step_kind::base, {}});
+                            record = G.find_type(G.bases(record)[local].type);
+                        }
+                        output.path.push_back({slot, endpoint_path_step_kind::member, {}});
+                    } catch (...) { return server_status::io_error; }
+                    output.type = field.type;
+                    set_array_origin(array.reserved, array_origin(field.reserved));
                     return server_status::success;
                 }
             }

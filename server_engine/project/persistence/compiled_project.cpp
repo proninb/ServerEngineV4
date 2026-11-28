@@ -2944,6 +2944,36 @@ bool compiled_project_view::construction(
 }
 
 
+bool compiled_project_view::indexed_array_member(
+    type_ref input_type, type_ref& array_type,
+    std::size_t& member_offset_index, std::int32_t& lower,
+    indexed_record_path& path) const noexcept {
+
+    type_handle handle;
+    if (!named(input_type, handle) ||
+        !find_indexed_record(handle,
+            [&](type_handle item, type_entry& value) { return type(item, value); },
+            [&](type_handle, std::size_t, std::size_t slot) {
+                base_record base;
+                return base_at(slot, base) ? find_type(base.type) : type_handle{};
+            }, path))
+        return false;
+
+    type_entry record;
+    if (!type(path.owner, record)) return false;
+    const auto index = static_cast<std::uint32_t>(record.index_member_slot() - 1);
+    member_record field;
+    derived_type_record array;
+    if (!member(path.owner, index, field) || !derived(field.type, array) ||
+        array.kind != derived_type_kind::bounded_array)
+        return false;
+
+    array_type = field.type;
+    member_offset_index = static_cast<std::size_t>(record.members.begin) + index;
+    lower = array_origin(field.reserved);
+    return true;
+}
+
 bool compiled_project_view::endpoint_path(
     endpoint_path_handle path,
     endpoint_path_record& output) const noexcept {
@@ -8253,14 +8283,16 @@ compiled_project_image_result compiled_project_view::verify_sources() const noex
             file_kind physical_kind;
             source_map_range physical_range;
 
-            if (!source_file(
-                    contribution.file,
-                    physical_path,
-                    physical_kind,
-                    physical_range) ||
-                physical_kind !=
-                    semantic_domain) {
-
+            const bool physical_found = source_file(
+                contribution.file, physical_path, physical_kind, physical_range);
+            // A Header relative binding is owned by a Source root but
+            // originates in the Header that declares its default link.
+            const bool physical_kind_matches = physical_found &&
+                (physical_kind == semantic_domain ||
+                 (contribution.data.kind() == source_data_kind::link &&
+                  semantic_domain == file_kind::source &&
+                  physical_kind == file_kind::header));
+            if (!physical_kind_matches) {
                 return invalid;
             }
 
@@ -8328,17 +8360,53 @@ compiled_project_image_result compiled_project_view::verify_sources() const noex
                 const auto contribution_index =
                     root_range.begin + offset;
 
-                source_contribution_record contribution;
+                source_contribution_record contribution{};
+                const bool in_range = contribution_index < contribution_count;
+                const bool already_owned = in_range && owned[contribution_index];
+                const bool contribution_found = in_range && !already_owned &&
+                    source_contribution(contribution_index, contribution);
+                // Source parsing can instantiate a Header template using the
+                // active Source root. Do not permit ordinary Header types here.
+                const bool source_owned_header_type = contribution_found &&
+                    kind == file_kind::source &&
+                    semantic_domains[contribution_index] == file_kind::header &&
+                    (contribution.data.kind() == source_data_kind::type_definition ||
+                     contribution.data.kind() == source_data_kind::type_declaration);
+                bool source_owned_specialization = false;
+                std::string_view source_owned_type_name;
+                if (source_owned_header_type) {
+                    const auto type_identity = identity_at_slot(contribution.data.slot());
+                    source_owned_type_name = string(identity_name(type_identity));
+                    const auto open = source_owned_type_name.find('<');
+                    // The parser interns specialization names as Name<args>,
+                    // in the same scope as the primary template identity.
+                    if (open != std::string_view::npos && open != 0 &&
+                        open + 2 < source_owned_type_name.size() &&
+                        source_owned_type_name.back() == '>') {
+                        std::size_t depth = 0;
+                        bool balanced = true;
+                        for (std::size_t pos = open; pos < source_owned_type_name.size(); ++pos) {
+                            const auto ch = source_owned_type_name[pos];
+                            if (ch == '<') ++depth;
+                            else if (ch == '>') {
+                                if (depth == 0 || (--depth == 0 && pos + 1 != source_owned_type_name.size())) {
+                                    balanced = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (balanced && depth == 0) {
+                            const auto primary_name = find_string(source_owned_type_name.substr(0, open));
+                            const auto primary = primary_name ? find_identity(
+                                identity_parent(type_identity), primary_name, identity_kind::type) : identity_ref{};
+                            source_owned_specialization = primary && !find_type(primary);
+                        }
+                    }
+                }
+                const bool domain_matches = contribution_found &&
+                    (semantic_domains[contribution_index] == kind || source_owned_specialization);
 
-                if (contribution_index >= contribution_count ||
-                    owned[contribution_index] ||
-                    !source_contribution(
-                        contribution_index,
-                        contribution) ||
-                    semantic_domains[
-                        contribution_index] !=
-                        kind) {
-
+                if (!domain_matches) {
                     return invalid;
                 }
 

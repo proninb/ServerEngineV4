@@ -5738,7 +5738,9 @@ static_assert(
 
 server_status apply_header_relative_bindings(
     std::span<const header_relative_binding_v2> bindings, const string_table& strings,
-    graph& G, source_map& sources, std::size_t first_object, parser_failure* failure) noexcept {
+    graph& G, source_map& sources, std::size_t first_object, parser_failure* failure,
+    std::span<const header_binding_root_range> roots) noexcept {
+    CW_SOURCE_BIND_COUNT(apply_calls);
     if (bindings.empty()) return server_status::success;
     try {
         struct resolved_binding {
@@ -5747,71 +5749,92 @@ server_status apply_header_relative_bindings(
             source_typed_endpoint target, referent;
         };
         std::unordered_multimap<std::uint32_t, resolved_binding> by_type;
-        source_endpoint_resolver resolver{G};
-        const auto decode = [&](string_id path, type_ref owner, source_typed_endpoint& endpoint) {
-            endpoint.type = endpoint.object_type = owner;
-            constructor_path_reader reader{strings.get(path)};
-            source_endpoint_resolver::failure error;
-            while (!reader.remaining.empty()) {
-                std::string_view field;
-                std::uint64_t index;
-                if (endpoint.path.size() >= 128 || !reader.next(field, index, true))
-                    return server_status::project_configuration_invalid;
-                if (field.empty()) {
-                    derived_type_record array;
-                    auto status = resolver.prepare_index(endpoint, array, error);
-                    if (!succeeded(status)) return status;
-                    status = resolver.append_index(endpoint, array, index, error);
-                    if (!succeeded(status)) return status;
-                } else {
-                    type_handle record, declaring;
-                    auto status = resolver.prepare_member(endpoint, record, error);
-                    if (!succeeded(status)) return status;
-                    status = resolver.append_member(endpoint, record, strings.find(field), declaring, error);
-                    if (!succeeded(status)) return status;
-                }
-            }
-            return server_status::success;
-        };
         const auto fail_binding = [&](const header_relative_binding_v2& binding, std::string_view message) {
             if (failure) *failure = {parser_failure_kind::semantic, binding.file, binding.source, message};
             return server_status::project_configuration_invalid;
         };
-        for (const auto& binding : bindings) {
-            const auto owner = G.named(G.find_type(binding.owner));
-            if (!owner) return fail_binding(binding, "Aggregate reference owner type was not defined");
-            resolved_binding resolved{&binding};
-            auto status = decode(binding.target, owner, resolved.target);
-            if (!succeeded(status))
-                return fail_binding(binding, "Invalid target path in Header aggregate reference");
-            status = decode(binding.referent, owner, resolved.referent);
-            if (!succeeded(status)) {
-                const auto* object = G.find(G.find_object(binding.static_referent));
-                if (!object)
-                    return fail_binding(binding, "Unknown referent in Header aggregate reference");
-                resolved.static_referent = binding.static_referent;
-                resolved.referent.path.clear();
-                resolved.referent.type = resolved.referent.object_type = object->type;
+        {
+            CW_SOURCE_PROFILE(header_bind_prepare);
+            source_endpoint_resolver resolver{G};
+            const auto decode = [&](string_id path, type_ref owner, source_typed_endpoint& endpoint) {
+                endpoint.type = endpoint.object_type = owner;
+                constructor_path_reader reader{strings.get(path)};
+                source_endpoint_resolver::failure error;
+                while (!reader.remaining.empty()) {
+                    std::string_view field;
+                    std::uint64_t index;
+                    if (endpoint.path.size() >= 128 || !reader.next(field, index, true))
+                        return server_status::project_configuration_invalid;
+                    if (field.empty()) {
+                        derived_type_record array;
+                        auto status = resolver.prepare_index(endpoint, array, error);
+                        if (!succeeded(status)) return status;
+                        status = resolver.append_index(endpoint, array, index, error);
+                        if (!succeeded(status)) return status;
+                    } else {
+                        type_handle record, declaring;
+                        auto status = resolver.prepare_member(endpoint, record, error);
+                        if (!succeeded(status)) return status;
+                        status = resolver.append_member(endpoint, record, strings.find(field), declaring, error);
+                        if (!succeeded(status)) return status;
+                    }
+                }
+                return server_status::success;
+            };
+            for (const auto& binding : bindings) {
+                CW_SOURCE_BIND_COUNT(bindings_visited);
+                const auto owner = G.named(G.find_type(binding.owner));
+                if (!owner) return fail_binding(binding, "Aggregate reference owner type was not defined");
+                resolved_binding resolved{&binding};
+                auto status = decode(binding.target, owner, resolved.target);
+                if (!succeeded(status))
+                    return fail_binding(binding, "Invalid target path in Header aggregate reference");
+                status = decode(binding.referent, owner, resolved.referent);
+                if (!succeeded(status)) {
+                    const auto* object = G.find(G.find_object(binding.static_referent));
+                    if (!object)
+                        return fail_binding(binding, "Unknown referent in Header aggregate reference");
+                    resolved.static_referent = binding.static_referent;
+                    resolved.referent.path.clear();
+                    resolved.referent.type = resolved.referent.object_type = object->type;
+                }
+                derived_type_record target, source;
+                if (!G.derived(resolved.target.type, target) ||
+                    (binding.address ? target.kind != derived_type_kind::pointer :
+                        (target.kind != derived_type_kind::lvalue_reference &&
+                         target.kind != derived_type_kind::rvalue_reference)))
+                    return fail_binding(binding, "Header binding requires a reference or an explicit pointer target");
+                auto source_type = resolved.referent.type;
+                if (G.derived(source_type, source) &&
+                    (source.kind == derived_type_kind::lvalue_reference ||
+                     source.kind == derived_type_kind::rvalue_reference)) source_type = source.child;
+                const bool compatible = binding.address
+                    ? pointer_address_compatible(G, resolved.target.type, source_type)
+                    : qualified_object_compatible(G, target.child, source_type);
+                if (!compatible) {
+                    if (source_type != resolved.referent.type)
+                        resolved.referent.path.push_back({0, endpoint_path_step_kind::dereference, {}});
+                    if (!append_public_base_path(G, source_type, target.child, resolved.referent.path))
+                        return fail_binding(binding, "Header aggregate reference types differ");
+                    type_ref base = target.child;
+                    derived_type_record qualifier;
+                    while (G.derived(base, qualifier) && (qualifier.kind == derived_type_kind::const_qualified ||
+                            qualifier.kind == derived_type_kind::volatile_qualified)) base = qualifier.child;
+                    resolved.referent.type = base;
+                }
+                CW_SOURCE_BIND_COUNT(bindings_decoded);
+                by_type.emplace(owner.value(), std::move(resolved));
             }
-            derived_type_record target, source;
-            if (!G.derived(resolved.target.type, target) ||
-                (binding.address ? target.kind != derived_type_kind::pointer :
-                    (target.kind != derived_type_kind::lvalue_reference &&
-                     target.kind != derived_type_kind::rvalue_reference)))
-                return fail_binding(binding, "Header binding requires a reference or an explicit pointer target");
-            auto source_type = resolved.referent.type;
-            if (G.derived(source_type, source) &&
-                (source.kind == derived_type_kind::lvalue_reference ||
-                 source.kind == derived_type_kind::rvalue_reference)) source_type = source.child;
-            if (binding.address ? !pointer_address_compatible(G, resolved.target.type, source_type) :
-                    !qualified_object_compatible(G, target.child, source_type))
-                return fail_binding(binding, "Header aggregate reference types differ");
-            by_type.emplace(owner.value(), std::move(resolved));
         }
+        CW_SOURCE_PROFILE(header_bind_apply);
 
         std::unordered_map<std::uint32_t, bool> relevant;
         const auto contains = [&](auto&& self, type_ref type) -> bool {
-            if (const auto cached = relevant.find(type.value()); cached != relevant.end()) return cached->second;
+            if (const auto cached = relevant.find(type.value()); cached != relevant.end()) {
+                CW_SOURCE_BIND_COUNT(relevance_hits);
+                return cached->second;
+            }
+            CW_SOURCE_BIND_COUNT(relevance_misses);
             relevant.emplace(type.value(), false);
             bool result = by_type.contains(type.value());
             derived_type_record derived;
@@ -5834,6 +5857,8 @@ server_status apply_header_relative_bindings(
 
         std::vector<endpoint_path_step> prefix;
         std::vector<endpoint_path_step> steps;
+        // Deferred links retain original Source root and physical Header file.
+        source_map* destination = &sources;
         const auto apply = [&](auto&& self, identity_ref object, type_ref object_type, type_ref type) -> server_status {
             if (!contains(contains, type)) return server_status::success;
             if (prefix.size() >= 128) return server_status::project_configuration_invalid;
@@ -5856,11 +5881,14 @@ server_status apply_header_relative_bindings(
                 auto status = endpoint(binding.target, target);
                 if (!succeeded(status)) return status;
                 // Explicit Source links override type-local defaults.
-                if (G.link_at_target(target)) continue;
+                if (G.link_at_target(target)) {
+                    CW_SOURCE_BIND_COUNT(links_skipped);
+                    continue;
+                }
                 if (binding.static_referent) {
                     endpoint_path_handle path;
-                    const auto type = binding.referent.type;
-                    status = G.intern_resolved_endpoint_path(type, {}, type, path);
+                    status = G.intern_resolved_endpoint_path(binding.referent.object_type,
+                        binding.referent.path, binding.referent.type, path);
                     referent = {binding.static_referent, endpoint_ref::from_path(path)};
                 } else status = endpoint(binding.referent, referent);
                 if (!succeeded(status)) return status;
@@ -5868,7 +5896,8 @@ server_status apply_header_relative_bindings(
                 status = G.add_link(referent, target, link);
                 if (!succeeded(status))
                     return fail_binding(*binding.source, "Unable to create Header aggregate reference binding");
-                status = sources.add(binding.source->file, source_data_ref::link(link));
+                CW_SOURCE_BIND_COUNT(links_created);
+                status = destination->add(binding.source->file, source_data_ref::link(link));
                 if (!succeeded(status)) return status;
             }
 
@@ -5906,15 +5935,38 @@ server_status apply_header_relative_bindings(
             return server_status::success;
         };
 
-        for (std::size_t i = first_object; i < G.object_count(); ++i) {
-            const auto object = G.object_at(i);
-            const auto* found = G.find(object);
-            if (found == nullptr) continue;
-            const auto type = found->type;
-            const auto status = apply(apply, G.identity(object), type, type);
+        const auto apply_range = [&](std::size_t begin, std::size_t end) -> server_status {
+            if (begin > end || end > G.object_count())
+                return server_status::project_configuration_invalid;
+            for (std::size_t i = begin; i < end; ++i) {
+                CW_SOURCE_BIND_COUNT(objects_visited);
+                const auto object = G.object_at(i);
+                const auto* found = G.find(object);
+                if (found == nullptr) continue;
+                const auto type = found->type;
+                const auto status = apply(apply, G.identity(object), type, type);
+                if (!succeeded(status)) return status;
+            }
+            return server_status::success;
+        };
+        if (roots.empty()) return apply_range(first_object, G.object_count());
+
+        source_map deferred;
+        destination = &deferred;
+        std::size_t previous_end = roots.front().begin;
+        for (const auto& root : roots) {
+            if (root.begin != previous_end || root.end < root.begin || root.end > G.object_count())
+                return server_status::project_configuration_invalid;
+            auto status = deferred.begin_root(root.root);
             if (!succeeded(status)) return status;
+            status = apply_range(root.begin, root.end);
+            if (!succeeded(status)) return status;
+            status = deferred.end_root();
+            if (!succeeded(status)) return status;
+            previous_end = root.end;
         }
-        return server_status::success;
+        if (previous_end != G.object_count()) return server_status::project_configuration_invalid;
+        return sources.merge_deferred_links(deferred);
     }
     catch (...) { return server_status::io_error; }
 }
@@ -6241,9 +6293,6 @@ server_status parse_semantic_project(
             files, lexical, frontend_root_count, configuration,
             strings, identities, G, sources, failure, warnings, telemetry, &source_preparation, &template_definitions);
         if (!succeeded(result)) return result;
-        const auto bindings = apply_header_relative_bindings(
-            template_definitions.relative_bindings, strings, G, sources, G.object_count(), failure);
-        if (!succeeded(bindings)) return bindings;
 
         // SOURCE-V2-PERF-02-PRESERVE-INPUT-COUNTERS:
         // The shared finalization below reads input_telemetry (OLD Source).

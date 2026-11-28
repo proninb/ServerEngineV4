@@ -335,6 +335,52 @@ void test_root_ownership_and_file_projection(test_state &tests) {
                      succeeded(invalid.add(file_id{3}, data(source_data_kind::link, 12345))) &&
                      succeeded(invalid.end_root()) && !succeeded(invalid.finalize(3, identities, G)),
                  "reject missing Graph datum");
+    // Header root processed before a lower-numbered Source root; an empty
+    // Source root shares the original contribution boundary with the next one.
+    source_map deferred_base;
+    source_map deferred_links;
+    if (tests.expect(
+            succeeded(deferred_base.begin_root(file_id{3})) &&
+            succeeded(deferred_base.add(file_id{3}, definition)) &&
+            succeeded(deferred_base.end_root()) &&
+            succeeded(deferred_base.begin_root(file_id{1})) &&
+            succeeded(deferred_base.end_root()) &&
+            succeeded(deferred_base.begin_root(file_id{2})) &&
+            succeeded(deferred_base.add(file_id{2}, object)) &&
+            succeeded(deferred_base.add_dependency(type_identity)) &&
+            succeeded(deferred_base.add_initialization(source)) &&
+            succeeded(deferred_base.end_root()) &&
+            succeeded(deferred_links.begin_root(file_id{2})) &&
+            succeeded(deferred_links.add(file_id{5}, link)) &&
+            succeeded(deferred_links.end_root()) &&
+            succeeded(deferred_base.merge_deferred_links(deferred_links)) &&
+            succeeded(deferred_base.finalize(5, identities, G)),
+            "merge deferred link provenance and finalize")) {
+        const auto header = deferred_base.root(file_id{3});
+        const auto root = deferred_base.root(file_id{2});
+        source_map_file_view physical;
+        tests.expect(header.size() == 1 && header[0].data == definition &&
+            deferred_base.root(file_id{1}).empty() && root.size() == 2 &&
+            root[0].data == object && root[1].data == link && root[1].file == file_id{5},
+            "deferred links retain original root and physical Header ownership");
+        tests.expect(deferred_base.root_dependencies(file_id{2}).size() == 1 &&
+            deferred_base.root_initializations(file_id{2}).size() == 1 &&
+            deferred_base.link_presence_entries().size() == 1 &&
+            deferred_base.link_presence_entries()[0] == 1 &&
+            deferred_base.file(file_id{5}, physical) && physical.size() == 1,
+            "deferred merge preserves dependencies, initializations and reverse file projection");
+    }
+    source_map wrong_root;
+    source_map staged_wrong;
+    tests.expect(succeeded(wrong_root.begin_root(file_id{1})) && succeeded(wrong_root.end_root()) &&
+        succeeded(staged_wrong.begin_root(file_id{2})) && succeeded(staged_wrong.add(file_id{3}, link)) &&
+        succeeded(staged_wrong.end_root()) && !succeeded(wrong_root.merge_deferred_links(staged_wrong)),
+        "deferred provenance rejects unknown root");
+    source_map wrong_kind;
+    tests.expect(succeeded(wrong_kind.begin_root(file_id{1})) &&
+        succeeded(wrong_kind.add(file_id{3}, definition)) && succeeded(wrong_kind.end_root()) &&
+        !succeeded(wrong_root.merge_deferred_links(wrong_kind)), "deferred provenance rejects non-link data");
+
     source_map empty;
     tests.expect(succeeded(empty.begin_root(file_id{1})) && succeeded(empty.end_root()) &&
                      !succeeded(empty.begin_root(file_id{1})),

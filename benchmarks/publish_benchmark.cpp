@@ -87,7 +87,12 @@
 #include <sys/resource.h>
 #endif
 
-#ifdef CW_RUNTIME_OBJECT_LANES_AB
+#if defined(_WIN32)
+#include "../experiments/runtime-object-lanes-01/shm_audit.hpp"
+#if defined(_MSC_VER)
+#pragma comment(lib, "bcrypt.lib")
+#endif
+#elif defined(CW_RUNTIME_OBJECT_LANES_AB)
 #include "../experiments/runtime-object-lanes-01/shm_audit.hpp"
 #endif
 
@@ -807,6 +812,7 @@ int main(
     const bool source_detail = std::string_view{argv[1]} == "publish-source-profile";
 #ifdef CW_PUBLISH_SOURCE_PROFILE
     cw::server::source_profile::data.enabled=source_detail;
+    cw::server::source_profile::data.all_roots=std::getenv("CW_SOURCE_PROFILE_ALL") != nullptr;
     if(source_detail) cw::server::source_profile::calibrate();
     if(const auto* seed=std::getenv("CW_SOURCE_PROFILE_SEED"))
         cw::server::source_profile::data.seed=static_cast<std::uint32_t>(std::strtoul(seed,nullptr,10));
@@ -869,9 +875,10 @@ int main(
     }
 
     if (mode == benchmark_mode::audit && cw::server::succeeded(status) && project) {
-        if (project->compiled().verify_contents() !=
-            cw::server::compiled_project_image_result::success) {
-            std::cerr << "Compiled artifact audit failed\n";
+        const auto audit_result = project->compiled().verify_contents();
+        if (audit_result != cw::server::compiled_project_image_result::success) {
+            std::cerr << "Compiled artifact audit failed: result="
+                      << static_cast<unsigned>(audit_result) << '\n';
             return 3;
         }
     }
@@ -963,14 +970,38 @@ int main(
     const auto peak =
         peak_working_set_bytes();
 
-#ifdef CW_RUNTIME_OBJECT_LANES_AB
+    // Optional Windows-only diagnostic, independent of runtime experiments.
     std::string shm_audit_sha;
-    if (const auto* enabled = std::getenv("CW_RUNTIME_SHM_AUDIT"); enabled && std::string_view{enabled} == "1") {
-        // After operation timer and peak WS capture; never used by the timing runner.
-        shm_audit_sha = runtime_object_lanes01::sha256(project->shm().bytes().first(
-            static_cast<std::size_t>(project->runtime_size())));
-    }
+    std::uint64_t shm_audit_bytes = 0;
+    std::uintptr_t shm_audit_base = 0;
+    if (const auto* enabled = std::getenv("CW_RUNTIME_SHM_AUDIT");
+        enabled && std::string_view{enabled} == "1") {
+#if defined(_WIN32)
+        if (mode != benchmark_mode::load && mode != benchmark_mode::load_profile &&
+            mode != benchmark_mode::audit) {
+            std::cerr << "SHM audit requires LOAD or AUDIT mode\n";
+            return 3;
+        }
+        const auto bytes = project->shm().bytes();
+        const auto size = project->runtime_size();
+        if (size == 0 || size > bytes.size() || bytes.data() == nullptr) {
+            std::cerr << "Invalid SHM audit range\n";
+            return 3;
+        }
+        try {
+            shm_audit_sha = runtime_object_lanes01::sha256(
+                bytes.first(static_cast<std::size_t>(size)));
+            shm_audit_bytes = size;
+            shm_audit_base = reinterpret_cast<std::uintptr_t>(bytes.data());
+        } catch (const std::exception& error) {
+            std::cerr << "SHM audit failed: " << error.what() << '\n';
+            return 3;
+        }
+#else
+        std::cerr << "SHM audit is available only on Windows\n";
+        return 3;
 #endif
+    }
     std::cout
         << "mode="
         << argv[1]
@@ -1541,9 +1572,12 @@ int main(
               << ",object_phase_ms=" << static_cast<double>(cw::server::detail::last_object_phase_ns)/1000000.0
               << ",pretouch_ms=" << static_cast<double>(cw::server::detail::last_pretouch_ns)/1000000.0
               << ",pretouch_bytes=" << cw::server::detail::last_pretouch_bytes;
-    if (!shm_audit_sha.empty())
-        std::cout << ",shm_audit_sha256=" << shm_audit_sha << ",shm_audit_bytes=" << project->runtime_size();
 #endif
+    if (!shm_audit_sha.empty()) {
+        std::cout << ",shm_audit_sha256=" << shm_audit_sha
+                  << ",shm_audit_bytes=" << shm_audit_bytes
+                  << ",shm_audit_base=" << shm_audit_base;
+    }
 #ifdef CW_SOURCE_TARGET_CONTEXT_AB
     std::cout << ",target_context=" << cw::server::detail::source_target_context;
 #ifdef CW_SOURCE_TARGET_CONTEXT_AUDIT

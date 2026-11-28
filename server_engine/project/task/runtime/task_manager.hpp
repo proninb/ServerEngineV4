@@ -35,7 +35,7 @@ public:
     bool start(task_configuration configuration,
                const std::filesystem::path& project_directory,
                std::uint32_t timeout_ms, const shm_attachment& attachment,
-               std::string& error);
+               std::string& error, std::string_view selected = {});
     struct no_barrier_diagnostics {
         std::uint64_t scheduled = 0;
         std::uint64_t dispatched = 0;
@@ -57,11 +57,14 @@ public:
     bool finish_kill(std::size_t index) noexcept;
     // Caller holds Server scheduler_mutex. TASKINIT executes at this boundary.
     bool restart_one(const std::string& id, std::size_t& index, std::string& error);
+    bool restart_stopped(std::string& error);
     [[nodiscard]] std::size_t active_count() const noexcept;
     [[nodiscard]] bool take_manual_kill() noexcept {
         return manual_kill.exchange(false, std::memory_order_acq_rel);
     }
-    bool tick(std::uint64_t cycle, bool frozen, std::string& error);
+    enum class tick_wait { configured_timeout, indefinite };
+    bool tick(std::uint64_t cycle, bool frozen, std::string& error,
+              tick_wait wait = tick_wait::configured_timeout);
     bool tick_overlap(std::uint64_t cycle, bool frozen, std::string& error);
     bool reap(std::string& error);
     void drain() noexcept;

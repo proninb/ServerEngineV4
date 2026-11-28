@@ -13,6 +13,8 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <unordered_map>
+#include <map>
 #include <vector>
 
 namespace cw::server {
@@ -1614,24 +1616,6 @@ static void unwrap_endpoint_type(const compiled_project_view& project, type_ref&
     }
 }
 
-static bool indexed_record_array(const compiled_project_view& project,
-    type_ref type, type_ref& array_type, std::size_t& member_offset_index, std::int32_t& origin) noexcept {
-    type_handle handle;
-    type_entry record;
-    if (!project.named(type, handle) || !project.type(handle, record) || !record.index_member_slot())
-        return false;
-
-    const auto index = static_cast<std::uint32_t>(record.index_member_slot() - 1);
-    member_record member;
-    derived_type_record array;
-    if (!project.member(handle, index, member) || !project.derived(member.type, array) ||
-        array.kind != derived_type_kind::bounded_array) return false;
-    origin = array_origin(member.reserved);
-    array_type = member.type;
-    member_offset_index = static_cast<std::size_t>(record.members.begin) + index;
-    return true;
-}
-
 static runtime_query_result resolve_endpoint_type(const compiled_project_view& project,
     std::string_view path, type_ref& type) noexcept {
     while (!path.empty()) {
@@ -1648,7 +1632,8 @@ static runtime_query_result resolve_endpoint_type(const compiled_project_view& p
             derived_type_record array;
             if (!project.derived(type, array) || array.kind != derived_type_kind::bounded_array) {
                 std::size_t ignored;
-                if (!indexed_record_array(project, type, type, ignored, origin) || !project.derived(type, array))
+                indexed_record_path path;
+                if (!project.indexed_array_member(type, type, ignored, origin, path) || !project.derived(type, array))
                     return runtime_query_result::unsupported_type;
             }
             std::uint64_t index;
@@ -2218,8 +2203,14 @@ runtime_query_result index_runtime_array(const compiled_project_view& project,
         derived_type_record array;
         if (!project.derived(type, array) || array.kind != derived_type_kind::bounded_array) {
             std::size_t member_index;
-            if (!indexed_record_array(project, type, type, member_index, origin) || !project.derived(type, array))
+            indexed_record_path path;
+            if (!project.indexed_array_member(type, type, member_index, origin, path) || !project.derived(type, array))
                 return runtime_query_result::unsupported_type;
+            for (std::size_t i = 0; i < path.depth; ++i) {
+                record_offset base;
+                if (!bindings.base_offset(path.base_slots[i], base) || !add_offset(offset, base, offset))
+                    return runtime_query_result::invalid_runtime;
+            }
             record_offset member;
             if (!bindings.member_offset(member_index, member) || !add_offset(offset, member, offset))
                 return runtime_query_result::invalid_runtime;
@@ -2699,6 +2690,54 @@ runtime_query_result set_runtime_value(const compiled_project_view& project,
     return runtime_query_result::success;
 }
 
+// Specialization identities retain PLC aliases and global qualification.
+static std::string cpp_specialization_key(std::string_view text,
+    const std::unordered_map<std::string_view, std::string_view>& aliases) {
+    std::string key;
+    const auto append = [&](auto&& self, std::string_view& input) -> void {
+        while (!input.empty()) {
+            const auto ch = input.front();
+            if (ch == ',' || ch == ')' || ch == '>') return;
+            if (input.starts_with("array(")) {
+                input.remove_prefix(6);
+                self(self, input);
+                if (input.empty() || input.front() != ',') return;
+                input.remove_prefix(1);
+                key += '[';
+                self(self, input);
+                if (input.empty() || input.front() != ')') return;
+                input.remove_prefix(1);
+                key += ']';
+                continue;
+            }
+            if (ch == '<') {
+                key += ch;
+                input.remove_prefix(1);
+                for (;;) {
+                    self(self, input);
+                    if (input.empty()) return;
+                    const auto separator = input.front();
+                    key += separator;
+                    input.remove_prefix(1);
+                    if (separator == '>') break;
+                    if (separator != ',') return;
+                }
+                continue;
+            }
+            const auto split = input.find_first_of("<>,)");
+            auto token = input.substr(0, split);
+            input.remove_prefix(token.size());
+            while (token.starts_with(' ')) token.remove_prefix(1);
+            while (token.ends_with(' ')) token.remove_suffix(1);
+            if (token.starts_with("::")) token.remove_prefix(2);
+            if (const auto alias = aliases.find(token); alias != aliases.end()) token = alias->second;
+            key += token;
+        }
+    };
+    append(append, text);
+    return text.empty() ? key : std::string{};
+}
+
 bool build_task_variable_catalog(const compiled_project_view& project,
     const runtime_binding_index& bindings, std::span<const std::byte> runtime,
     std::vector<std::byte>& output) noexcept {
@@ -2754,14 +2793,278 @@ bool build_task_variable_catalog(const compiled_project_view& project,
                 runtime_query_result::success || !entry.size || entry.bit != bit ||
                 !add(name, entry) || !add(source, entry)) return false;
         }
-        if (entries.size() > UINT32_MAX) return false;
+        using string_slice = std::pair<std::uint32_t, std::uint32_t>;
+        std::vector<task_object_catalog_entry> objects;
+        std::unordered_map<std::uint32_t, string_slice> type_names;
+        const auto store_name = [&](std::string_view spelling, string_slice& slice) {
+            if (spelling.size() > UINT32_MAX - names.size()) return false;
+            slice = {static_cast<std::uint32_t>(names.size()), static_cast<std::uint32_t>(spelling.size())};
+            names.append(spelling);
+            return true;
+        };
+        const auto store_type = [&](type_ref type, string_slice& slice) {
+            if (auto found = type_names.find(type.value()); found != type_names.end()) {
+                slice = found->second;
+                return true;
+            }
+            std::string spelling;
+            if (!format_type_name(project, type, spelling, scratch) || !store_name(spelling, slice)) return false;
+            type_names.emplace(type.value(), slice);
+            return true;
+        };
+        const auto extent = [&](auto&& self, type_ref type, runtime_offset& size, unsigned depth) -> bool {
+            if (depth >= 128) return false;
+            type_handle handle;
+            if (project.named(type, handle)) return bindings.record_size(handle, size);
+            if (type.kind() == type_ref_kind::intrinsic) {
+                std::uint8_t bytes;
+                if (!bindings.intrinsic_size(static_cast<intrinsic_type>(type.payload()), bytes)) return false;
+                size = bytes;
+                return true;
+            }
+            derived_type_record shape;
+            if (!project.derived(type, shape)) return false;
+            if (shape.kind == derived_type_kind::pointer ||
+                shape.kind == derived_type_kind::lvalue_reference || shape.kind == derived_type_kind::rvalue_reference) {
+                std::uint8_t bytes;
+                std::uint64_t unused;
+                if (!bindings.reference_layout(bytes, unused)) return false;
+                size = bytes;
+                return true;
+            }
+            if (!self(self, shape.child, size, depth + 1)) return false;
+            if (shape.kind == derived_type_kind::bounded_array) {
+                if (!size || shape.payload > UINT64_MAX / size) return false;
+                size *= shape.payload;
+            }
+            return true;
+        };
+        struct block_instance {
+            runtime_offset address;
+            runtime_offset order;
+            std::uint32_t concrete_type;
+            std::uint64_t type_id = 0;
+        };
+        std::vector<block_instance> blocks;
+        std::string object_path;
+        const auto walk = [&](auto&& self, type_ref type, runtime_offset offset,
+            string_slice label, string_slice concrete, bool base, unsigned depth,
+            std::int32_t array_origin_value = 0, bool indexed_member = false, runtime_offset whole = 0) -> bool {
+            if (depth >= 128 || offset >= runtime.size()) return false;
+            derived_type_record shape;
+            if (project.derived(type, shape) &&
+                (shape.kind == derived_type_kind::lvalue_reference || shape.kind == derived_type_kind::rvalue_reference)) {
+                if (normalize_location(project, bindings, runtime, type, offset) != runtime_query_result::success)
+                    return true;
+                string_slice alias;
+                if (!store_name(object_path, alias)) return false;
+                objects.push_back({offset, alias.first, alias.second, 0, 0, 0, 0});
+                return true;
+            }
+            if (project.derived(type, shape) &&
+                (shape.kind == derived_type_kind::const_qualified || shape.kind == derived_type_kind::volatile_qualified))
+                return self(self, shape.child, offset, label, concrete, base, depth + 1);
+            string_slice view;
+            if (!store_type(type, view)) return false;
+            if (!base) {
+                if (!store_name(object_path, label)) return false;
+                concrete = view;
+            }
+            if (!base) whole = offset;
+            if (std::string_view(names).substr(view.first, view.second) == "U_BLOCK")
+                blocks.push_back({whole, offset, concrete.first});
+            objects.push_back({offset, label.first, label.second, concrete.first, concrete.second, view.first, view.second});
+            type_handle record;
+            type_entry entry;
+            const auto path_size = object_path.size();
+            if (project.named(type, record) && project.type(record, entry) && entry.kind == graph_type_kind::record) {
+                for (std::uint32_t i = 0; i < entry.bases.count; ++i) {
+                    base_record parent;
+                    record_offset relative;
+                    const auto slot = entry.bases.begin + i;
+                    if (!project.base_at(slot, parent) || !bindings.base_offset(slot, relative) ||
+                        !self(self, project.named(project.find_type(parent.type)), offset + relative, label, concrete, true, depth + 1, 0, false, whole))
+                        return false;
+                }
+                for (std::uint32_t i = 0; i < entry.members.count; ++i) {
+                    member_record member;
+                    record_offset relative;
+                    if (!project.member(record, i, member) || !bindings.member_offset(entry.members.begin + i, relative))
+                        return false;
+                    object_path.push_back('.');
+                    object_path.append(project.string(member.name));
+                    const bool indexed = entry.index_member_slot() == i + 1;
+                    if (!self(self, member.type, offset + relative, {}, {}, false, depth + 1,
+                        indexed ? array_origin(member.reserved) : 0, indexed)) return false;
+                    object_path.resize(path_size);
+                }
+            } else if (project.derived(type, shape) && shape.kind == derived_type_kind::bounded_array) {
+                runtime_offset stride;
+                if (!extent(extent, shape.child, stride, 0) || !stride ||
+                    shape.payload > (runtime.size() - offset) / stride) return false;
+                if (indexed_member) {
+                    const std::string original = object_path;
+                    const auto parent_size = object_path.rfind('.');
+                    if (parent_size == std::string::npos) return false;
+                    for (std::uint64_t i = 0; i < shape.payload; ++i) {
+                        object_path.resize(parent_size);
+                        object_path += '[' + std::to_string(static_cast<std::int64_t>(i) + array_origin_value) + ']';
+                        if (!self(self, shape.child, offset + i * stride, {}, {}, false, depth + 1)) return false;
+                    }
+                    object_path = original;
+                } else {
+                    for (std::uint64_t i = 0; i < shape.payload; ++i) {
+                        object_path += '[' + std::to_string(i) + ']';
+                        if (!self(self, shape.child, offset + i * stride, {}, {}, false, depth + 1)) return false;
+                        object_path.resize(path_size);
+                    }
+                }
+            }
+            return true;
+        };
+        for (std::size_t i = 0; i < project.object_count(); ++i) {
+            const auto handle = project.object_at(i);
+            if (!handle) continue;
+            object_entry object;
+            runtime_offset offset;
+            if (!project.object(handle, object) || !bindings.object_offset(handle, offset) ||
+                !qualified_identity_name(project, project.identity(handle), object_path, scratch) ||
+                !walk(walk, object.type, offset, {}, {}, false, 0)) return false;
+        }
+        if (entries.size() > UINT32_MAX || objects.size() > UINT32_MAX) return false;
+        std::map<std::string, std::string_view> alias_storage;
+        for (std::size_t i = 0; i < project.type_count(); ++i) {
+            const auto handle = project.type_at(i);
+            type_entry type;
+            std::string name;
+            if (!handle || !project.type(handle, type) ||
+                (type.kind != graph_type_kind::intrinsic_alias && type.kind != graph_type_kind::nominal_scalar) ||
+                !qualified_identity_name(project, project.identity(handle), name, scratch)) continue;
+            if (const auto* intrinsic = intrinsic_type_name(type.storage_intrinsic()))
+                alias_storage.emplace(std::move(name), intrinsic);
+        }
+        std::unordered_map<std::string_view, std::string_view> aliases(alias_storage.begin(), alias_storage.end());
+        std::unordered_map<std::uint32_t, string_slice> cpp_names;
+        for (const auto& [id, slice] : type_names) {
+            const auto name = std::string_view(names).substr(slice.first, slice.second);
+            if (name.find('<') == std::string_view::npos) continue;
+            const auto key = cpp_specialization_key(name, aliases);
+            string_slice spelling;
+            if (key.empty() || !store_name(key, spelling)) return false;
+            cpp_names.emplace(slice.first, spelling);
+        }
+        string_slice cpp_view, block_type, typed_view;
+        if (!store_name("@cpp", cpp_view) || !store_name("U_BLOCK", block_type) ||
+            !store_name("@typed", typed_view)) return false;
+        const auto spelling = [&](std::uint32_t start, std::uint32_t length) {
+            return std::string_view(names).substr(start, length);
+        };
+        // Keep at least one empty bucket and preserve the first physical/alias entry.
+        std::size_t slot_count = 1;
+        while (slot_count < objects.size() + objects.size() / 2 + 1) slot_count *= 2;
+        if (slot_count > UINT32_MAX) return false;
+        std::vector<std::uint32_t> slots(slot_count);
+        using group_key = std::pair<std::string_view, std::string_view>;
+        struct group_data {
+            string_slice type;
+            string_slice view;
+            std::vector<std::uint64_t> offsets;
+        };
+        std::map<group_key, group_data> groups;
+        const auto add_group = [&](group_key key, string_slice type, string_slice view, std::uint64_t offset) {
+            auto it = groups.try_emplace(key, group_data{type, view, {}}).first;
+            it->second.offsets.push_back(offset);
+        };
+        for (std::size_t i = 0; i < objects.size(); ++i) {
+            const auto& entry = objects[i];
+            const auto type = spelling(entry.type_offset, entry.type_size);
+            const auto view = spelling(entry.view_offset, entry.view_size);
+            if (type == view) {
+                const auto object_name = spelling(entry.name_offset, entry.name_size);
+                auto slot = task_object_name_hash(object_name) & (slot_count - 1);
+                while (slots[slot]) {
+                    const auto& previous = objects[slots[slot] - 1];
+                    if (object_name == spelling(previous.name_offset, previous.name_size)) break;
+                    slot = (slot + 1) & (slot_count - 1);
+                }
+                if (!slots[slot]) slots[slot] = static_cast<std::uint32_t>(i + 1);
+            }
+            if (type.empty()) continue;
+            const string_slice concrete{entry.type_offset, entry.type_size};
+            const string_slice base{entry.view_offset, entry.view_size};
+            if (type == view) {
+                add_group({}, {}, {}, entry.offset);
+                add_group({type, {}}, concrete, {}, entry.offset);
+                if (const auto cpp = cpp_names.find(entry.type_offset); cpp != cpp_names.end())
+                    add_group({spelling(cpp->second.first, cpp->second.second), "@cpp"},
+                        cpp->second, cpp_view, entry.offset);
+            }
+            add_group({{}, view}, {}, base, entry.offset);
+            add_group({type, view}, concrete, base, entry.offset);
+        }
+        auto& typed_words = groups.try_emplace({"U_BLOCK", "@typed"},
+            group_data{block_type, typed_view, {}}).first->second.offsets;
+        typed_words.reserve(blocks.size() * 3);
+        std::unordered_map<std::uint32_t, std::uint64_t> block_ids;
+        std::unordered_map<std::uint64_t, std::string_view> block_keys;
+        for (const auto& [id, plc] : type_names) {
+            const auto cpp = cpp_names.find(plc.first);
+            const auto key = cpp == cpp_names.end() ? plc : cpp->second;
+            const auto text = spelling(key.first, key.second);
+            const auto hash = task_object_name_hash(text);
+            const auto [it, inserted] = block_keys.try_emplace(hash, text);
+            if (!inserted && it->second != text) return false;
+            block_ids.emplace(plc.first, hash);
+        }
+        for (auto& block : blocks) block.type_id = block_ids.at(block.concrete_type);
+        std::stable_sort(blocks.begin(), blocks.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.type_id < rhs.type_id;
+        });
+        for (const auto& block : blocks) {
+            typed_words.push_back(block.address);
+            typed_words.push_back(block.order);
+            typed_words.push_back(block.type_id);
+        }
+        if (groups.size() > UINT32_MAX) return false;
+
         const auto table_size = entries.size() * sizeof(variable_catalog_entry);
-        output.resize(sizeof(variable_catalog_header) + table_size + names.size());
+        const auto names_offset = sizeof(variable_catalog_header) + table_size;
+        const auto index_offset = names_offset + names.size();
+        const auto slots_size = slots.size() * sizeof(slots.front());
+        const auto groups_size = groups.size() * sizeof(task_object_index_group);
+        std::uint64_t offset_count = 0;
+        for (const auto& [key, group] : groups) offset_count += group.offsets.size();
+        const auto object_table_offset = index_offset + sizeof(task_object_index_header) +
+            slots_size + groups_size + offset_count * sizeof(std::uint64_t) + sizeof(std::uint64_t);
+        const auto object_table_size = objects.size() * sizeof(task_object_catalog_entry);
+        output.resize(object_table_offset + object_table_size + sizeof(task_object_catalog_footer));
         const variable_catalog_header header{variable_catalog_magic,
             static_cast<std::uint32_t>(entries.size()), output.size()};
+        const task_object_catalog_footer footer{object_table_offset,
+            static_cast<std::uint32_t>(objects.size()), task_object_catalog_magic};
+        const task_object_index_header index{task_object_index_magic, offset_count,
+            static_cast<std::uint32_t>(slots.size()), static_cast<std::uint32_t>(groups.size())};
         std::memcpy(output.data(), &header, sizeof header);
         if (table_size) std::memcpy(output.data() + sizeof header, entries.data(), table_size);
-        if (!names.empty()) std::memcpy(output.data() + sizeof header + table_size, names.data(), names.size());
+        if (!names.empty()) std::memcpy(output.data() + names_offset, names.data(), names.size());
+        std::memcpy(output.data() + index_offset, &index, sizeof index);
+        auto* groups_out = output.data() + index_offset + sizeof index + slots_size;
+        std::memcpy(groups_out - slots_size, slots.data(), slots_size);
+        auto* offsets_out = groups_out + groups_size;
+        std::uint64_t begin = 0;
+        for (const auto& [key, group] : groups) {
+            const task_object_index_group record{group.type.first, group.type.second,
+                group.view.first, group.view.second, begin, group.offsets.size()};
+            std::memcpy(groups_out, &record, sizeof record);
+            groups_out += sizeof record;
+            if (!group.offsets.empty()) std::memcpy(offsets_out + begin * sizeof(std::uint64_t), group.offsets.data(),
+                group.offsets.size() * sizeof(std::uint64_t));
+            begin += group.offsets.size();
+        }
+        const std::uint64_t index_start = index_offset;
+        std::memcpy(output.data() + object_table_offset - sizeof index_start, &index_start, sizeof index_start);
+        if (object_table_size) std::memcpy(output.data() + object_table_offset, objects.data(), object_table_size);
+        std::memcpy(output.data() + object_table_offset + object_table_size, &footer, sizeof footer);
         return true;
     } catch (...) {
         return false;
