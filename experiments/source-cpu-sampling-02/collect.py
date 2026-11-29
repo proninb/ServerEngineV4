@@ -18,6 +18,8 @@ def main():
     p.add_argument('--exe',type=pathlib.Path,required=True)
     p.add_argument('--project',type=pathlib.Path,required=True)
     p.add_argument('--out',type=pathlib.Path,required=True)
+    p.add_argument('--expected-types',type=int,default=24027)
+    p.add_argument('--golden',type=pathlib.Path,help='JSON with golden_artifacts entries containing sha256')
     p.add_argument('--blocks',type=int,default=8);p.add_argument('--repeats',type=int,default=6)
     action=p.add_mutually_exclusive_group(required=True);action.add_argument('--check',action='store_true');action.add_argument('--capture',action='store_true');action.add_argument('--control',action='store_true')
     args=p.parse_args();exe=args.exe.resolve();project=args.project.resolve();out=args.out.resolve()
@@ -43,6 +45,9 @@ def main():
     wpr=pathlib.Path(os.environ['SystemRoot'])/'System32/wpr.exe'
     golden={'compiled.bin':'a49506c8df1a999d68624f3a3fd0c317516015b7375deb992ced99736b75522d',
             'runtime.bin':'a0281b3bb48103a7cd339cccd072d24f3524db9932bc67b58a714906996b5ee6'}
+    if args.golden:
+        golden={name:entry['sha256'] for name,entry in json.loads(args.golden.read_text())['golden_artifacts'].items()}
+        assert set(golden)=={'compiled.bin','runtime.bin'}
     rows=[];owned=False;instance='CWSourceCpu02'+uuid.uuid4().hex[:10]
     os.environ['_NT_SYMBOL_PATH']=str(exe.parent)
     manifest.update(instance=instance,profile='CPU.Verbose.File',status='running',golden_hashes=golden)
@@ -53,7 +58,7 @@ def main():
                 writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
     def run(block,mode,repeat):
         before=time.perf_counter_ns()
-        proc=subprocess.Popen([str(exe),'publish-timeline',str(project),'24027'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        proc=subprocess.Popen([str(exe),'publish-timeline',str(project),str(args.expected_types)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:stdout,stderr=proc.communicate()
         except BaseException:
             proc.wait()

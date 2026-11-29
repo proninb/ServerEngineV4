@@ -375,6 +375,10 @@ if(SERVER_ENGINE_BUILD_BENCHMARKS)
         benchmarks/publish_benchmark.cpp
         ${SERVER_ENGINE_V4_BENCHMARK_SOURCES}
     )
+    option(SERVER_ENGINE_SOURCE_PATH_INTERN_PROFILE "Benchmark-only typed Source path shadow audit" OFF)
+    if(SERVER_ENGINE_SOURCE_PATH_INTERN_PROFILE)
+        target_compile_definitions(ServerEngineV4PublishBenchmark PRIVATE CW_SOURCE_PATH_INTERN_PROFILE=1)
+    endif()
     if(SERVER_ENGINE_PUBLISH_SOURCE_PROFILE)
         target_compile_definitions(ServerEngineV4PublishBenchmark PRIVATE CW_PUBLISH_SOURCE_PROFILE=1)
     endif()

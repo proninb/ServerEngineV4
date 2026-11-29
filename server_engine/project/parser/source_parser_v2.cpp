@@ -1,6 +1,9 @@
 #include "source_token_binding_policy.hpp"
 #include "../construction/source_index_audit.hpp"
 #include "../construction/publish_source_profile.hpp"
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+#include "../construction/source_path_profile.hpp"
+#endif
 #include "char_array_value.hpp"
 #ifdef CW_RESOLVED_G_01
 #include "../../../experiments/resolved-g-01/capture.hpp"
@@ -429,6 +432,9 @@ public:
     static constexpr std::uint64_t string_path_max_bound = 256;
 #endif
 
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+    void report_path_profile() const { shadow.print(std::cout); }
+#endif
     void export_input_profile(semantic_parse_telemetry& result) const noexcept {
         result.source_decode_ns += input_profile.source_decode_ns;
         result.source_intern_ns += input_profile.source_intern_ns;
@@ -765,7 +771,13 @@ private:
             return server_status::project_configuration_invalid;
         const auto text = model_spelling(index);
         if (text.empty()) return server_status::project_configuration_invalid;
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+        const auto status = strings.intern(text, output);
+        if (succeeded(status)) shadow.identifier(output.value());
+        return status;
+#else
         return strings.intern(text, output);
+#endif
     }
 
     // Materialize one model token lazily, in canonical order. Importantly,
@@ -845,6 +857,9 @@ private:
 #endif
         const auto status = input.next(current);
         if (!succeeded(status)) return input_error();
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+        if (current.kind == token_kind::identifier) shadow.identifier(current.identifier.value());
+#endif
         return server_status::success;
     }
 
@@ -861,6 +876,9 @@ private:
             {
                 const auto status = input.next(buffered);
                 if (!succeeded(status)) return input_error();
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+                if (buffered.kind == token_kind::identifier) shadow.identifier(buffered.identifier.value());
+#endif
             }
             has_buffered = true;
         }
@@ -1730,6 +1748,9 @@ private:
     [[nodiscard]] server_status model_direct_endpoint(
         identity_ref scope_id, std::size_t begin, std::size_t end,
         endpoint& output) noexcept {
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+        const auto path_ticket = shadow.begin();
+#endif
         string_id object_name;
         auto status = server_status::success;
         if (begin + 1 == model_token_cursor &&
@@ -1790,6 +1811,9 @@ private:
                 catch (...) { return server_status::io_error; }
                 output.type = derived.child;
                 i += 3;
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+                shadow.index(logical_index);
+#endif
                 continue;
             }
             // Syntactically known '.identifier' step.
@@ -1816,6 +1840,9 @@ private:
             type_ref member_type;
             status = resolve_member(record, member_name, member, owner, member_type, path);
             if (!succeeded(status)) return status;
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+            shadow.member(member_name.value());
+#endif
             if (owner != record) {
                 status = dependency(G.identity(owner));
                 if (!succeeded(status)) return status;
@@ -1861,6 +1888,10 @@ private:
                 "Invalid Source endpoint path");
             output.ref = {who, endpoint_ref::from_path(result)};
         }
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+        shadow.observe(path_ticket, 1, output.object_type.value(), output.type.value(),
+            std::span<const endpoint_path_step>{path});
+#endif
         return server_status::success;
     }
 
@@ -2012,6 +2043,9 @@ private:
     [[nodiscard]] server_status read_endpoint(identity_ref scope_id,
         endpoint& output, identity_ref prebound_object = {}, unsigned depth = 0) noexcept {
     CW_SOURCE_PROFILE(endpoints);
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+        const auto path_ticket = depth == 0 ? shadow.begin() : source_path_profile::ticket{};
+#endif
         if (depth >= 128) return fail(parser_failure_kind::unsupported, "Source endpoint too deep");
         unsigned stars = 0;
         while (at(token_kind::star)) {
@@ -2029,7 +2063,15 @@ private:
             status = read_endpoint_suffix(output);
         } else status = read_endpoint_primary(scope_id, output, prebound_object);
         if (!succeeded(status)) return status;
-        while (stars--) { status = dereference_pointer(output); if (!succeeded(status)) return status; }
+        while (stars--) { status = dereference_pointer(output); if (!succeeded(status)) return status;
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+            shadow.dereference();
+#endif
+        }
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+        if (depth == 0) shadow.observe(path_ticket, 0, output.object_type.value(), output.type.value(),
+            std::span<const endpoint_path_step>{output.path});
+#endif
         return server_status::success;
     }
 
@@ -2101,6 +2143,9 @@ private:
                     return fail(parser_failure_kind::semantic, "Array index out of range");
                 status = endpoint_resolver.append_index(output, d, negative ? -value : value, resolver_error);
                 if (!succeeded(status)) return endpoint_status(status, resolver_error);
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+                shadow.index(negative ? -value : value);
+#endif
                 status = advance(); if (!succeeded(status)) return status;
                 status = expect(token_kind::r_bracket, "Expected ']'");
                 if (!succeeded(status)) return status;
@@ -2110,6 +2155,9 @@ private:
             if (at(token_kind::arrow)) {
                 status = dereference_pointer(output);
                 if (!succeeded(status)) return status;
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+                shadow.dereference();
+#endif
             }
             type_handle record;
             status = endpoint_resolver.prepare_member(output, record, resolver_error);
@@ -2122,6 +2170,9 @@ private:
             type_handle owner;
             status = endpoint_resolver.append_member(output, record, current.identifier, owner, resolver_error);
             if (!succeeded(status)) return endpoint_status(status, resolver_error);
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+            shadow.member(current.identifier.value());
+#endif
             if (owner != record) { status = dependency(G.identity(owner));
                 if (!succeeded(status)) return status; }
             output.location = {current.source_offset, current.source_length};
@@ -2644,6 +2695,9 @@ private:
     // Source-pass-local cache: never serialized; no profiler counters.
     string_path_cache_type string_path_cache;
 #endif
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+    source_path_profile::audit shadow{source_path_profile::requested()};
+#endif
     source_endpoint_resolver endpoint_resolver;
 };
 
@@ -2772,6 +2826,13 @@ server_status parse_source_roots_v2(
     }
     const auto externs_valid = parser.validate_externs();
     if (!succeeded(externs_valid)) return externs_valid;
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+    // Deferred Header relative bindings are not explicit Source endpoints.
+    // Time/count them separately so their cost cannot be attributed to Path reuse.
+    const bool path_profile_enabled = source_path_profile::requested();
+    const auto header_binding_start = path_profile_enabled ? clock::now() : clock::time_point{};
+    const auto header_binding_before = path_profile_enabled ? G.link_count() : 0;
+#endif
     // Prepare once against the final type domain, then apply to the objects
     // owned by each original root. No Source statements are replayed.
     if (templates != nullptr) {
@@ -2779,6 +2840,15 @@ server_status parse_source_roots_v2(
             strings, G, sources, G.object_count(), failure, binding_roots);
         if (!succeeded(bound)) return bound;
     }
+#ifdef CW_SOURCE_PATH_INTERN_PROFILE
+    if (path_profile_enabled) {
+        const auto header_binding_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            clock::now() - header_binding_start).count();
+        std::cout << "SOURCE_PATH_HEADER_PROFILE before_links=" << header_binding_before
+            << " after_links=" << G.link_count() << " elapsed_ns=" << header_binding_ns << '\n';
+        parser.report_path_profile();
+    }
+#endif
     if (telemetry) {
         parser.export_input_profile(*telemetry);
         if (decoded.ready())

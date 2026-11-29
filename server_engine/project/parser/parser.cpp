@@ -26,6 +26,8 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <string_view>
 #include <type_traits>
@@ -5855,6 +5857,67 @@ server_status apply_header_relative_bindings(
             return result;
         };
 
+        // DEFERRED-HEADER-LINK-PLAN-01: PUBLISH-local, opt-in candidate.
+        // Record only paths actually interned by the original first traversal.
+        // Never intern a referent ahead of a Source override check.
+        const bool plan_enabled = [] {
+#ifdef _MSC_VER
+            char* value = nullptr;
+            std::size_t length = 0;
+            const auto error = _dupenv_s(&value, &length, "CW_DEFERRED_HEADER_LINK_PLAN");
+            const bool enabled = error == 0 && value && std::string_view(value) == "1";
+            std::free(value);
+            return enabled;
+#else
+            const char* value = std::getenv("CW_DEFERRED_HEADER_LINK_PLAN");
+            return value && std::string_view(value) == "1";
+#endif
+        }();
+        struct link_plan_entry {
+            const resolved_binding* binding;
+            endpoint_ref target;
+            endpoint_ref referent;
+        };
+        struct link_plan {
+            bool usable = true;
+            std::vector<link_plan_entry> entries;
+        };
+        // Bound retained vector capacity and number of map nodes. Plans for
+        // larger or partially overridden first instances use the original walk.
+        constexpr std::size_t max_plan_entries = 65536;
+        constexpr std::size_t max_total_capacity = 1048576;
+        constexpr std::size_t max_plan_types = 16384;
+        std::unordered_map<std::uint32_t, link_plan> plans;
+        std::size_t plan_capacity = 0;
+        std::uint64_t plan_hits = 0, plan_builds = 0, plan_fallbacks = 0;
+        std::uint64_t plan_replayed = 0;
+        link_plan* capture = nullptr;
+        const auto discard_capture = [&] {
+            if (!capture) return;
+            plan_capacity -= capture->entries.capacity();
+            std::vector<link_plan_entry>().swap(capture->entries);
+            capture->usable = false;
+            capture = nullptr;
+        };
+        const auto remember = [&](const resolved_binding& binding,
+                                  object_endpoint target, object_endpoint referent) {
+            if (!capture) return;
+            auto& entries = capture->entries;
+            if (entries.size() >= max_plan_entries) { discard_capture(); return; }
+            if (entries.size() == entries.capacity()) {
+                const auto old_capacity = entries.capacity();
+                const auto desired = (std::min)(max_plan_entries,
+                    (std::max)(std::size_t{8}, old_capacity * 2));
+                if (desired - old_capacity > max_total_capacity - plan_capacity) {
+                    discard_capture(); return;
+                }
+                try { entries.reserve(desired); }
+                catch (...) { discard_capture(); return; }
+                plan_capacity += entries.capacity() - old_capacity;
+                if (plan_capacity > max_total_capacity) { discard_capture(); return; }
+            }
+            entries.push_back({&binding, target.member, referent.member});
+        };
         std::vector<endpoint_path_step> prefix;
         std::vector<endpoint_path_step> steps;
         // Deferred links retain original Source root and physical Header file.
@@ -5883,6 +5946,9 @@ server_status apply_header_relative_bindings(
                 // Explicit Source links override type-local defaults.
                 if (G.link_at_target(target)) {
                     CW_SOURCE_BIND_COUNT(links_skipped);
+                    // The original path does not resolve the referent here.
+                    // Do not speculate or change endpoint path handle order.
+                    discard_capture();
                     continue;
                 }
                 if (binding.static_referent) {
@@ -5899,6 +5965,7 @@ server_status apply_header_relative_bindings(
                 CW_SOURCE_BIND_COUNT(links_created);
                 status = destination->add(binding.source->file, source_data_ref::link(link));
                 if (!succeeded(status)) return status;
+                remember(binding, target, referent);
             }
 
             const auto visit = [&](type_ref child, endpoint_path_step step) {
@@ -5935,6 +6002,67 @@ server_status apply_header_relative_bindings(
             return server_status::success;
         };
 
+        const auto replay_plan = [&](identity_ref object, const link_plan& plan) -> server_status {
+            for (const auto& op : plan.entries) {
+                ++plan_replayed;
+                const object_endpoint target{object, op.target};
+                if (G.link_at_target(target)) {
+                    CW_SOURCE_BIND_COUNT(links_skipped);
+                    continue;
+                }
+                const auto& binding = *op.binding;
+                const object_endpoint referent{
+                    binding.static_referent ? binding.static_referent : object, op.referent};
+                link_handle link;
+                auto status = G.add_link(referent, target, link);
+                if (!succeeded(status))
+                    return fail_binding(*binding.source, "Unable to create Header aggregate reference binding");
+                CW_SOURCE_BIND_COUNT(links_created);
+                status = destination->add(binding.source->file, source_data_ref::link(link));
+                if (!succeeded(status)) return status;
+            }
+            return server_status::success;
+        };
+        const auto apply_object = [&](identity_ref object, type_ref type) -> server_status {
+            if (!plan_enabled) return apply(apply, object, type, type);
+            const auto cached = plans.find(type.value());
+            if (cached != plans.end()) {
+                if (cached->second.usable) {
+                    ++plan_hits;
+                    return replay_plan(object, cached->second);
+                }
+                ++plan_fallbacks;
+                return apply(apply, object, type, type);
+            }
+            if (plans.size() >= max_plan_types || plan_capacity >= max_total_capacity) {
+                ++plan_fallbacks;
+                return apply(apply, object, type, type);
+            }
+            // The first instance follows the original DFS exactly. Its endpoint
+            // refs are stable Graph handles, never addresses or instance WHO.
+            auto it = plans.end();
+            try { it = plans.try_emplace(type.value()).first; }
+            catch (...) {
+                ++plan_fallbacks;
+                return apply(apply, object, type, type);
+            }
+            capture = &it->second;
+            const auto status = apply(apply, object, type, type);
+            capture = nullptr;
+            if (it->second.usable && succeeded(status)) ++plan_builds;
+            else ++plan_fallbacks;
+            return status;
+        };
+        const auto report_plan = [&] {
+            if (plan_enabled)
+                std::fprintf(stderr, "DEFERRED_HEADER_LINK_PLAN builds=%llu hits=%llu fallbacks=%llu replayed=%llu capacity=%llu bytes=%llu\n",
+                    static_cast<unsigned long long>(plan_builds),
+                    static_cast<unsigned long long>(plan_hits),
+                    static_cast<unsigned long long>(plan_fallbacks),
+                    static_cast<unsigned long long>(plan_replayed),
+                    static_cast<unsigned long long>(plan_capacity),
+                    static_cast<unsigned long long>(plan_capacity * sizeof(link_plan_entry)));
+        };
         const auto apply_range = [&](std::size_t begin, std::size_t end) -> server_status {
             if (begin > end || end > G.object_count())
                 return server_status::project_configuration_invalid;
@@ -5944,12 +6072,16 @@ server_status apply_header_relative_bindings(
                 const auto* found = G.find(object);
                 if (found == nullptr) continue;
                 const auto type = found->type;
-                const auto status = apply(apply, G.identity(object), type, type);
+                const auto status = apply_object(G.identity(object), type);
                 if (!succeeded(status)) return status;
             }
             return server_status::success;
         };
-        if (roots.empty()) return apply_range(first_object, G.object_count());
+        if (roots.empty()) {
+            const auto status = apply_range(first_object, G.object_count());
+            report_plan();
+            return status;
+        }
 
         source_map deferred;
         destination = &deferred;
@@ -5966,7 +6098,9 @@ server_status apply_header_relative_bindings(
             previous_end = root.end;
         }
         if (previous_end != G.object_count()) return server_status::project_configuration_invalid;
-        return sources.merge_deferred_links(deferred);
+        const auto status = sources.merge_deferred_links(deferred);
+        report_plan();
+        return status;
     }
     catch (...) { return server_status::io_error; }
 }

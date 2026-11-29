@@ -3,8 +3,8 @@
   "source_sha256": "PASS: output hashes updated; original_sha256 preserved",
   "headers": 168,
   "source_nodes": 36212,
-  "publish": "PASS: working artifacts regenerated with whole-string initializations; STATE LOADED",
-  "server": "build/unitprotr-whole-string-bin/ServerEngineV4.exe",
+  "publish": "PASS: optimized PUBLISH/LOAD working artifacts regenerated; STATE LOADED",
+  "server": "build/unitprotr-publish-load-final-bin/ServerEngineV4.exe",
   "inherited_constructor_assignments": "PASS: frontend, persistence, Fixed Direct, Runtime V2, TCP PUBLISH/LOAD/fresh LOAD",
   "float_suffix_literals": "PASS: f/F, float rounding, negative zero, overflow rejection",
   "increment_decrement_declarations": "PASS: prefix/postfix, invalid parameters rejected",
@@ -56,7 +56,7 @@
     "FWM__FWM_SYS_MNGRA_PLC___NocVer__2_GEST_497.SRC_START_INDEX": 1,
     "FWM__FWM_SYS_MNGRA_PLC___NocVer__2_GEST_497.DEST_END_INDEX": 3
   },
-  "running_configuration": "build/unitprotr-whole-string-working-run/server.json",
+  "running_configuration": "build/unitprotr-publish-load-working-run/server.json",
   "plc_execution": "Not tested; project data loaded",
   "historical_tcp_diagnostics": {
     "warning_count": 25897,
@@ -97,5 +97,30 @@
     "compiled_format": 30,
     "runtime_format": 3,
     "report": "docs/WHOLE_STRING_INITIALIZATIONS.md"
+  },
+  "publish_load_optimization": {
+    "status": "PASS",
+    "scope": [
+      "PUBLISH",
+      "LOAD"
+    ],
+    "compiled_bytes": 2820563200,
+    "runtime_bytes": 1174431914,
+    "publish_seconds": 36.52,
+    "load_seconds": [
+      1.235,
+      1.24,
+      1.22
+    ],
+    "full_native_shm_equal_to_baseline": true,
+    "full_content_audit": "PASS",
+    "compiled_format": 31,
+    "runtime_format": 4,
+    "loads_previous_formats": [
+      30,
+      3
+    ],
+    "report": "docs/PUBLISH_LOAD_OPTIMIZATION_20261115.md",
+    "profile": "docs/benchmarks/unitprotr-publish-load-20261115.json"
   }
 }
