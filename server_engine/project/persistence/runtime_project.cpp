@@ -252,8 +252,6 @@ struct execution_counts final {
 
         link_record link;
         if (!project.link(handle, link)) return false;
-        std::uint8_t bit = 0;
-        if (project.bit_endpoint(link.source.member, bit)) continue;
         if (!count_endpoint(project, link.source, counts) ||
             !count_endpoint(project, link.target, counts)) return false;
     }
@@ -320,7 +318,7 @@ runtime_project_view::bind(
             image.data(),
             image_magic.data(),
             image_magic.size()) != 0 ||
-        (read_u32(image.data() + 8) != 3 && read_u32(image.data() + 8) != runtime_project_format_version) ||
+        read_u32(image.data() + 8) != runtime_project_format_version ||
         read_u32(image.data() + 12) != runtime_project_header_size ||
         read_u32(image.data() + 16) != runtime_project_directory_count ||
         read_u32(image.data() + 20) != runtime_project_directory_entry_size ||
@@ -358,7 +356,7 @@ runtime_project_view::bind(
             kind == compiled_project_section::runtime_execution_header;
         if (kind != expected_kind || (singleton && count != 1) ||
             (record_size != expected_record_size(kind) &&
-             !(kind == compiled_project_section::link_runtime && record_size == 8 && read_u32(image.data() + 8) >= 4)) ||
+             !(kind == compiled_project_section::link_runtime && record_size == 8)) ||
             record_size == 0 ||
             offset < previous_end ||
             (offset & 63u) != 0 ||
@@ -571,7 +569,7 @@ runtime_project_mutable_section(
 
     if (read_u32(entry) != static_cast<std::uint32_t>(kind) ||
         (read_u32(entry + 4) != expected_record_size(kind) &&
-         !(kind == compiled_project_section::link_runtime && read_u32(entry + 4) == 8 && read_u32(image.data() + 8) >= 4)))
+         !(kind == compiled_project_section::link_runtime && read_u32(entry + 4) == 8)))
         return {};
 
     const auto record_size = read_u32(entry + 4);

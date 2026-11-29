@@ -152,13 +152,12 @@ void test_nominal_scalar_persistence(test_state& tests) {
     type_entry entry;
     tests.expect(view.type(first,entry) && entry.kind==graph_type_kind::nominal_scalar &&
         entry.storage_intrinsic()==intrinsic_type::signed_short,"persist nominal storage without folding identity");
-    for (const auto version : {25u,26u}) {
+    for (const auto version : {25u,26u,27u,28u,29u,30u,31u}) {
         auto invalid_image=image.bytes;
         write_u32(invalid_image.data()+8,version);rewrite_header_crc(invalid_image);
         compiled_project_view invalid;
         const auto status=invalid.bind(invalid_image);
-        tests.expect(status==compiled_project_image_result::invalid_image ||
-            (status==compiled_project_image_result::success && invalid.verify_contents()==compiled_project_image_result::invalid_image),
+        tests.expect(status==compiled_project_image_result::invalid_image,
             "reject nominal types disguised as an older compiled format");
     }
 }
@@ -236,128 +235,6 @@ void test_runtime_v2_constructor_alias_target(test_state& tests) {
     std::memcpy(&actual, bytes.data() + target_at + leaf_at + input_at, sizeof actual);
     tests.expect(actual == reinterpret_cast<std::uintptr_t>(bytes.data()) + source_at,
         "alias target binding replaces its constructor reference default");
-}
-
-void test_bit_endpoint_materialization(test_state& tests) {
-    compiled_fixture fixture;
-    const auto resolve = [&](std::string_view text, identity_kind kind) {
-        string_id name;
-        identity_ref id;
-        (void)fixture.strings.intern(text, name);
-        (void)fixture.identities.resolve(fixture.identities.root(), name, kind, id);
-        return id;
-    };
-    const auto bool_id = resolve("U_BOOL", identity_kind::type);
-    const auto int_id = resolve("U_INT", identity_kind::type);
-    const auto object_id = resolve("DataBuf", identity_kind::object);
-    type_handle bool_alias, int_alias;
-    auto& graph = fixture.G;
-    if (!tests.expect(succeeded(graph.define_intrinsic_alias(bool_id, intrinsic_type::bool_type, bool_alias, true)) &&
-        succeeded(graph.define_intrinsic_alias(int_id, intrinsic_type::signed_short, int_alias, true, {bool_id, 16})),
-        "Define nominal integer and bool aliases")) return;
-    type_ref array;
-    object_handle object;
-    if (!tests.expect(succeeded(graph.derive(graph.named(int_alias), derived_type_kind::bounded_array, 2, array)) &&
-        succeeded(graph.add_object(object_id, array, object)), "Define array of aliased integers")) return;
-    const auto initialize = [&](std::span<const endpoint_path_step> steps, std::uint64_t value) {
-        endpoint_path_handle path;
-        bool replaced = false;
-        return succeeded(graph.intern_endpoint_path(array, steps, path)) &&
-            succeeded(graph.add_initialization({object_id, endpoint_ref::from_path(path)},
-                construction_value::constant(construction_kind::unsigned_integer, value), replaced));
-    };
-    std::array<endpoint_path_step, 2> steps{{
-        {1, endpoint_path_step_kind::array_index, {}}, {0, endpoint_path_step_kind::bit_index, {}}}};
-    if (!tests.expect(initialize(std::span{steps}.first(1), 6) && initialize(steps, 1),
-        "Initialize the whole scalar and its low bit")) return;
-    steps.back().value = 1;
-    if (!tests.expect(initialize(steps, 0), "Clear one bit")) return;
-    steps.back().value = 15;
-    if (!tests.expect(initialize(steps, 1), "Set the signed high bit")) return;
-    if (!tests.expect(initialize(std::span{steps}.first(1), 6) && initialize(steps, 1),
-        "Repeated scalar and bit assignments retain their relative order")) return;
-    steps.back().value = 0;
-    if (!tests.expect(initialize(steps, 1), "Set the low bit again after the whole scalar")) return;
-    steps.back().value = 1;
-    if (!tests.expect(initialize(steps, 0), "Clear the other bit again after the whole scalar")) return;
-    (void)fixture.sources.finalize(fixture.files.size(), fixture.identities, graph);
-    compiled_test_image image;
-    compiled_project_view view;
-    if (!tests.expect(build_test_compiled_image(fixture, image) == compiled_project_image_result::success,
-        "Build persisted bit endpoint paths")) return;
-    if (!tests.expect(view.bind(image.bytes) == compiled_project_image_result::success,
-        "Bind persisted bit endpoint paths")) return;
-    if (!tests.expect(view.verify_contents() == compiled_project_image_result::success,
-        "Audit persisted bit endpoint paths")) return;
-#if defined(_WIN32)
-    const server_abi_configuration abi{abi_target::windows_x64, 8};
-#else
-    const server_abi_configuration abi{abi_target::posix_x64, 8};
-#endif
-    runtime_layout fixed;
-    shm_layout layout;
-    shm_runtime_v2 model;
-    if (!tests.expect(prepare_runtime_layout(view, abi, fixed) == runtime_layout_result::success &&
-        prepare_shm_layout(view, abi, layout) == shm_layout_result::success &&
-        prepare_shm_runtime_v2(view, abi, layout, model) == shm_runtime_v2_result::success,
-        "Prepare both bit endpoint materializers")) return;
-    std::vector<std::byte> bytes(layout.size());
-    std::vector<std::byte> fixed_bytes(fixed.size());
-    if (!tests.expect(materialize_fixed_direct(view, fixed, abi, fixed_bytes) == fixed_direct_materialization_result::success,
-        "Fixed direct bit writes")) return;
-    if (!tests.expect(materialize_shm_runtime_v2_canonical(model, abi, layout, bytes) == shm_runtime_v2_result::success,
-        "Bit fixture canonical SHM")) return;
-    if (!tests.expect(mark_shm_runtime_v2_links(model, abi, layout, bytes) == shm_runtime_v2_result::success,
-        "Bit fixture mark links")) return;
-    if (!tests.expect(materialize_shm_runtime_v2_objects(model, abi, layout, bytes) == shm_runtime_v2_result::success,
-        "Bit fixture SHM objects")) return;
-    if (!tests.expect(materialize_shm_runtime_v2_links(model, abi, layout, bytes) == shm_runtime_v2_result::success,
-        "Bit fixture SHM links")) return;
-    if (!tests.expect(materialize_shm_runtime_v2_initializations(model, abi, layout, bytes) == shm_runtime_v2_result::success,
-        "V2 SHM bit writes")) return;
-    const auto stored_object = view.find_object(object_id);
-    shm_offset where = 0;
-    std::uint64_t fixed_where = 0;
-    const std::array expected{std::byte{0}, std::byte{0}, std::byte{5}, std::byte{128}};
-    tests.expect(layout.object_offset(stored_object, where) && fixed.object_offset(stored_object, fixed_where) &&
-        std::memcmp(bytes.data() + where, expected.data(), expected.size()) == 0 &&
-        std::memcmp(fixed_bytes.data() + fixed_where, expected.data(), expected.size()) == 0,
-        "Bit writes preserve siblings, neighboring bits and scalar SHM layout");
-    runtime_binding_index bindings;
-    runtime_value bit;
-    tests.expect(fixed.release_bindings(bindings) &&
-        get_runtime_value(view, bindings, fixed_bytes, "DataBuf[1].15", bit) == runtime_query_result::success &&
-        bit.type == intrinsic_type::bool_type && bit.bits == 1 &&
-        get_runtime_value(view, bindings, fixed_bytes, "DataBuf[1].1", bit) == runtime_query_result::success &&
-        bit.bits == 0 &&
-        get_runtime_value(view, bindings, fixed_bytes, "DataBuf[1].16", bit) == runtime_query_result::not_found,
-        "Read virtual bit endpoints through the runtime query");
-    shm_type_batch type_area;
-    compiled_project_runtime_type_counts type_counts;
-    runtime_project_layout physical_layout;
-    if (!tests.expect(prepare_shm_type_batch_inline64(view, abi, layout, type_area) == shm_type_batch_result::success,
-        "Prepare physical bit endpoint types")) return;
-    shm_type_batch_compiled_counts(type_area, type_counts);
-    if (!tests.expect(prepare_runtime_project_layout(view, type_counts, physical_layout, &model) ==
-        runtime_project_image_result::success, "Size physical bit endpoint image")) return;
-    std::vector<std::byte> physical_image(physical_layout.size());
-    runtime_project_view physical_view;
-    if (!tests.expect(encode_runtime_project_image(physical_layout, physical_image) == runtime_project_image_result::success &&
-        encode_shm_layout_columns(layout, abi, physical_image) == shm_layout_result::success &&
-        encode_shm_type_batch_physical_columns(type_area, physical_image) == shm_type_batch_result::success &&
-        encode_shm_runtime_v2_physical_columns(model, layout, physical_image) == shm_runtime_v2_result::success &&
-        physical_view.bind(physical_image) == runtime_project_image_result::success,
-        "Persist the physical bit initialization mask")) return;
-    shm_layout loaded_layout;
-    shm_runtime_v2 loaded_model;
-    attach_shm_layout_columns(physical_view, loaded_layout);
-    std::fill(bytes.begin(), bytes.end(), std::byte{});
-    tests.expect(prepare_shm_runtime_v2_persisted(physical_view, abi, loaded_layout, loaded_model) ==
-        shm_runtime_v2_result::success &&
-        materialize_shm_runtime_v2_initializations(loaded_model, abi, loaded_layout, bytes) ==
-            shm_runtime_v2_result::success &&
-        std::memcmp(bytes.data() + where, expected.data(), expected.size()) == 0,
-        "LOAD applies the persisted bit masks to the original scalar");
 }
 
 void test_packed_char_persistence_and_bounds(test_state& tests) {
@@ -552,9 +429,9 @@ void test_publish_compact_link_layout(test_state& tests) {
     std::vector<std::byte> image(dense_size.size());
     compiled_project_view view;
     if (!tests.expect(encode_compiled_project_image(f.strings, f.identities, f.G, f.assigns, f.files, f.sources, dense_size, image) == compiled_project_image_result::success &&
-        view.bind(image) == compiled_project_image_result::success && view.format_version() == 31 &&
+        view.bind(image) == compiled_project_image_result::success && view.format_version() == compiled_project_format_version &&
         view.verify_contents() == compiled_project_image_result::success,
-        "dense PUBLISH index selects format 31 and passes full content audit")) return;
+        "dense PUBLISH index selects current format and passes full content audit")) return;
     for (const auto id : targets)
         tests.expect(bool(view.find_link_target({id, endpoint_ref::from_path(ref_path)})),
             "dense persisted index preserves every link lookup under collisions");
@@ -585,12 +462,6 @@ void test_publish_compact_link_layout(test_state& tests) {
             runtime.bind(runtime_image) == runtime_project_image_result::success &&
             runtime.record_size(compiled_project_section::link_runtime) == (compact ? 8u : 32u),
             "encode and attach compact/wide physical columns")) return;
-        if (!compact) {
-            const std::uint32_t legacy_version = 3;
-            std::memcpy(runtime_image.data() + 8, &legacy_version, 4);
-            tests.expect(runtime.bind(runtime_image) == runtime_project_image_result::success,
-                "LOAD retains compatibility with version-3 wide physical links");
-        }
         shm_layout attached; attach_shm_layout_columns(runtime, attached); shm_runtime_v2 model;
         std::fill(bytes.begin(), bytes.end(), std::byte{});
         if (!tests.expect(prepare_shm_runtime_v2_persisted(runtime, abi, attached, model) == shm_runtime_v2_result::success &&
@@ -601,12 +472,11 @@ void test_publish_compact_link_layout(test_state& tests) {
             "LOAD materializes either physical link representation")) return;
         if (!compact) gold = bytes;
         else tests.expect(bytes == gold, "compact and wide links produce identical native references");
-        if (compact) {
-            const std::uint32_t legacy_version = 3;
-            std::memcpy(runtime_image.data() + 8, &legacy_version, 4);
+        for (const std::uint32_t obsolete_version : {3u, 4u}) {
+            std::memcpy(runtime_image.data() + 8, &obsolete_version, 4);
             runtime_project_view invalid_version;
             tests.expect(invalid_version.bind(runtime_image) == runtime_project_image_result::invalid_image,
-                "compact links require the version-4 descriptor contract");
+                "Both compact and wide links require the current Runtime format");
         }
     }
     // Large data layouts must remain representable without a compact truncation.
@@ -14095,8 +13965,7 @@ int main() {
         test_nested_defaults_persistence(tests);
         test_enum_persistence_runtime(tests);
         test_runtime_v2_constructor_alias_target(tests);
-        test_bit_endpoint_materialization(tests);
-        test_packed_char_persistence_and_bounds(tests);
+            test_packed_char_persistence_and_bounds(tests);
         test_whole_char_array_persistence(tests);
         test_publish_compact_link_layout(tests);
         test_pointer_address_persistence_runtime(tests);

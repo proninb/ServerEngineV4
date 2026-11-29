@@ -31,6 +31,10 @@ bool server_policy::is_demo_mutation(
     case server_request_kind::run_task:
     case server_request_kind::kill_task:
     case server_request_kind::start_task:
+    case server_request_kind::load_tasks:
+    case server_request_kind::load_task:
+    case server_request_kind::unload_tasks:
+    case server_request_kind::unload_task:
         return true;
 
     case server_request_kind::load:

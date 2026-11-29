@@ -53,6 +53,7 @@ struct task_configuration {
     task_timing_settings timing;
     std::vector<task_definition> tasks;
     std::vector<std::size_t> execution_order;
+    bool auto_load = false;
 };
 
 bool task_is_scheduled(

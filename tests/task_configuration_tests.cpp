@@ -77,6 +77,12 @@ int main() {
 
     const char* normal = R"({"version":1,"tasks":[]})";
     CHECK(parse_task_configuration(normal, configuration, error));
+    CHECK(!configuration.auto_load);
+    CHECK(parse_task_configuration(R"({"version":1,"auto_load":true,"tasks":[]})", configuration, error));
+    CHECK(configuration.auto_load);
+    CHECK(!parse_task_configuration(R"({"version":1,"auto_load":"true","tasks":[]})", configuration, error));
+    CHECK(!parse_task_configuration(R"({"version":1,"auto_load":true,"auto_load":false,"tasks":[]})", configuration, error));
+    CHECK(parse_task_configuration(normal, configuration, error));
     CHECK(configuration.timing.mode == task_timing_mode::normal);
     CHECK(configuration.timing.diagnostics.deadline.stop_over_ns == -1);
 

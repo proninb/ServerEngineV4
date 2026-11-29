@@ -281,22 +281,26 @@ void server_console::run() {
                 {},
                 {},
             });
-        } else if (verb == "STEP" || verb == "RUN_TASKS" || verb == "KILL_TASKS") {
+        } else if (verb == "STEP" || verb == "RUN_TASKS" || verb == "KILL_TASKS" || verb == "LOAD_TASKS" || verb == "UNLOAD_TASKS") {
             if (!(stream >> std::ws).eof()) {
                 std::cout << verb << " takes no arguments\n";
                 continue;
             }
             const auto kind = verb == "STEP" ? server_request_kind::step :
-                verb == "RUN_TASKS" ? server_request_kind::run_tasks : server_request_kind::kill_tasks;
+                verb == "RUN_TASKS" ? server_request_kind::run_tasks :
+                verb == "LOAD_TASKS" ? server_request_kind::load_tasks :
+                verb == "UNLOAD_TASKS" ? server_request_kind::unload_tasks : server_request_kind::kill_tasks;
             publish({kind, {}});
-        } else if (verb == "RUN_TASK" || verb == "KILL_TASK" || verb == "START_TASK") {
+        } else if (verb == "RUN_TASK" || verb == "KILL_TASK" || verb == "START_TASK" || verb == "LOAD_TASK" || verb == "UNLOAD_TASK") {
             server_request request;
             if (!(stream >> request.name) || !(stream >> std::ws).eof()) {
                 std::cout << verb << " requires one Task name\n";
                 continue;
             }
             request.kind = verb == "KILL_TASK" ? server_request_kind::kill_task :
-                verb == "RUN_TASK" ? server_request_kind::run_task : server_request_kind::start_task;
+                verb == "RUN_TASK" ? server_request_kind::run_task :
+                verb == "LOAD_TASK" ? server_request_kind::load_task :
+                verb == "UNLOAD_TASK" ? server_request_kind::unload_task : server_request_kind::start_task;
             publish(std::move(request));
         } else if (verb == "FREEZE") {
             publish({

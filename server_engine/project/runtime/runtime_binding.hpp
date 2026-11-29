@@ -62,6 +62,17 @@ public:
         std::uint8_t& size,
         std::uint64_t& target_base_address) const noexcept;
 
+    // Hash actual resolved ABI columns, not assumptions about runtime.bin.
+    template<class Visit> void visit_task_catalog_inputs(Visit&& visit) const {
+        visit(std::as_bytes(std::span{intrinsic_sizes}));
+        visit(std::as_bytes(std::span{&target_base_address_value,1}));
+        visit(std::as_bytes(std::span{&reference_size_value,1}));
+        visit(std::as_bytes(std::span{object_offsets}));
+        visit(std::as_bytes(std::span{record_sizes}));
+        visit(std::as_bytes(std::span{member_offsets}));
+        visit(std::as_bytes(std::span{base_offsets}));
+    }
+
 private:
     static constexpr std::size_t
     intrinsic_slot_count =

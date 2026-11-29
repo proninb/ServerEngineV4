@@ -124,9 +124,12 @@ struct runtime_link_index final {
     std::span<const std::string> objects,
     runtime_link_query& output) noexcept;
 
+// Cache epoch for the actual producer translation unit.
+[[nodiscard]] std::string_view task_catalog_producer_revision() noexcept;
+
 [[nodiscard]] bool build_task_variable_catalog(const compiled_project_view& project,
     const runtime_binding_index& bindings, std::span<const std::byte> runtime,
-    std::vector<std::byte>& output) noexcept;
+    std::vector<std::byte>& output, bool audit = false) noexcept;
 
 [[nodiscard]] runtime_query_result set_runtime_value(const compiled_project_view& project,
     const runtime_binding_index& bindings, std::span<std::byte> runtime,

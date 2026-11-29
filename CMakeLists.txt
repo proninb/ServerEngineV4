@@ -1802,3 +1802,23 @@ if(WIN32)
         tests/task_individual_tcp_hang_fixture.cpp)
     target_link_libraries(task_individual_tcp_hang_fixture PRIVATE SimTask)
 endif()
+
+# TASK-VARIABLE-CATALOG-COMPACT-01: portable producer/reader format fixture.
+if(BUILD_TESTING)
+    add_executable(ServerEngineV4TaskCompactCatalogTests tests/task_compact_catalog_tests.cpp)
+    target_include_directories(ServerEngineV4TaskCompactCatalogTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/server_engine)
+    target_compile_features(ServerEngineV4TaskCompactCatalogTests PRIVATE cxx_std_20)
+    add_test(NAME task_compact_catalog COMMAND ServerEngineV4TaskCompactCatalogTests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(ServerEngineV4SimTaskTypedApiTests tests/simtask_typed_api_tests.cpp)
+    target_compile_features(ServerEngineV4SimTaskTypedApiTests PRIVATE cxx_std_20)
+    add_test(NAME simtask_typed_api COMMAND ServerEngineV4SimTaskTypedApiTests)
+endif()
+
+if(WIN32 AND BUILD_TESTING)
+    add_executable(task_typed_lifecycle_fixture tests/task_typed_lifecycle_fixture.cpp)
+    target_link_libraries(task_typed_lifecycle_fixture PRIVATE SimTask)
+endif()
+

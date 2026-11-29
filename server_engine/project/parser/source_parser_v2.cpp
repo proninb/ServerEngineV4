@@ -2083,40 +2083,8 @@ private:
             (at(token_kind::pp_number) && spelling().starts_with('.'))) {
             if (steps.size() >= 128)
                 return fail(parser_failure_kind::unsupported, "Source endpoint too deep");
-            if (at(token_kind::pp_number)) {
-                const auto text = spelling().substr(1);
-                std::uint64_t index = 0;
-                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), index);
-                if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
-                    return fail(parser_failure_kind::syntax, "Bit index requires a decimal integer");
-                type_ref referent;
-                if (reference_referent(output.type, referent)) {
-                    if (steps.size() >= 127)
-                        return fail(parser_failure_kind::unsupported, "Source endpoint too deep");
-                    try { steps.push_back({0, endpoint_path_step_kind::dereference, {}}); }
-                    catch (...) { return server_status::io_error; }
-                    output.type = referent;
-                }
-                const auto scalar = strip_cv(G, output.type);
-                if (scalar != output.type) {
-                    derived_type_record qualifier;
-                    for (auto type = output.type; type != scalar && G.derived(type, qualifier); type = qualifier.child)
-                        if (qualifier.kind == derived_type_kind::const_qualified)
-                            return fail(parser_failure_kind::semantic, "Source assignment cannot modify a const bit");
-                }
-                type_handle owner;
-                const auto* entry = G.named(scalar, owner) ? G.find(owner) : nullptr;
-                const auto rule = entry ? entry->bits() : bit_rule{};
-                if (!rule.bit_count || index >= rule.bit_count)
-                    return fail(parser_failure_kind::semantic, "Bit index exceeds the alias cw::bits range");
-                status = dependency(G.identity(owner));
-                if (!succeeded(status)) return status;
-                output.type = rule.result_alias ? G.named(G.find_type(rule.result_alias)) : G.intrinsic(intrinsic_type::bool_type);
-                try { steps.push_back({index, endpoint_path_step_kind::bit_index, {}}); }
-                catch (...) { return server_status::io_error; }
-                output.location = {current.source_offset, current.source_length};
-                return advance();
-            }
+            if (at(token_kind::pp_number))
+                return fail(parser_failure_kind::syntax, "Numeric member selectors are unsupported; use an ordinary C++ member or array index");
             if (at(token_kind::l_bracket)) {
                 derived_type_record d;
                 status = endpoint_resolver.prepare_index(output, d, resolver_error);
@@ -2350,8 +2318,6 @@ private:
     }
 
     [[nodiscard]] server_status convert_address(type_ref pointer, endpoint& source) noexcept {
-        if (!source.path.empty() && source.path.back().kind == endpoint_path_step_kind::bit_index)
-            return fail(parser_failure_kind::semantic, "A bit endpoint has no C++ address");
         type_ref referent;
         if (reference_referent(source.type, referent)) {
             try { source.path.push_back({0, endpoint_path_step_kind::dereference, {}}); }
@@ -2427,9 +2393,6 @@ private:
             auto& source = assignment_source;
             status = read_endpoint(scope_id, source);
             if (!succeeded(status)) return status;
-            if (!source.path.empty() && source.path.back().kind == endpoint_path_step_kind::bit_index &&
-                !target.path.empty())
-                return fail(parser_failure_kind::semantic, "Bit aliases must be standalone Source references");
             type_ref source_type = source.type;
             type_ref inner;
             if (reference_referent(source_type, inner)) source_type = inner;

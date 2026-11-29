@@ -135,11 +135,11 @@ struct shm_runtime_v2_physical_initialization final {
     std::uint32_t target_program = 0;
 
     std::uint8_t size = 0;
-    // For size>0, reserved[0] is an optional eight-bit byte-write mask.
-    // size==0/reserved[0]==255 encodes char_array_store in value, referring
-    // to runtime_initialization_bytes. For a bit store, reserved[1] holds
-    // the bit position in the addressed byte plus one.
-    std::uint8_t reserved[3]{};
+    // For size>0, byte_mask selects which complete bytes to write.
+    // size==0/byte_mask==255 encodes char_array_store in value, referring
+    // to runtime_initialization_bytes. Padding is only for native alignment.
+    std::uint8_t byte_mask = 0;
+    std::uint8_t padding[2]{};
 };
 
 static_assert(
@@ -250,7 +250,7 @@ private:
         std::uint32_t dereference_count = 0;
 
         bool final_reference = false;
-        std::uint8_t reserved[7]{};
+        std::uint8_t padding[7]{};
     };
 
     static_assert(sizeof(endpoint_program) == 32);
@@ -275,7 +275,8 @@ private:
 
         std::uint8_t size = 0;
         // Same byte mask / whole-array descriptor tag as the persisted record.
-        std::uint8_t reserved[7]{};
+        std::uint8_t byte_mask = 0;
+        std::uint8_t padding[6]{};
     };
 
     static_assert(sizeof(initialization_plan) == 56);

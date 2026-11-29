@@ -1,6 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <array>
+#include <type_traits>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -14,31 +17,11 @@ namespace SimTask {
     void* SharedMemory() noexcept;
     std::size_t SharedMemorySize() noexcept;
 
-    // A bit has a scalar address and an index. Its lifetime is the SHM attachment.
+    // Native scalar address; no special bit references.
     struct Variable final {
         void* address = nullptr;
         std::uint8_t size = 0;
-        std::uint8_t bit = 0xff;
-
         explicit operator bool() const noexcept { return address != nullptr; }
-        bool is_bit() const noexcept {
-            return address && bit != 0xff && bit / 8 < size;
-        }
-        bool read_bit(bool& value) const noexcept {
-            if (!is_bit()) return false;
-            auto& byte = static_cast<std::uint8_t*>(address)[bit / 8];
-            value = (std::atomic_ref{byte}.load(std::memory_order_relaxed) & (1u << (bit % 8))) != 0;
-            return true;
-        }
-        bool write_bit(bool value) const noexcept {
-            if (!is_bit()) return false;
-            auto& byte = static_cast<std::uint8_t*>(address)[bit / 8];
-            const auto mask = static_cast<std::uint8_t>(1u << (bit % 8));
-            std::atomic_ref cell{byte};
-            if (value) cell.fetch_or(mask, std::memory_order_relaxed);
-            else cell.fetch_and(static_cast<std::uint8_t>(~mask), std::memory_order_relaxed);
-            return true;
-        }
     };
 
     struct BlockInstance {
@@ -59,6 +42,93 @@ namespace SimTask {
     Variable getvar(std::string_view name) noexcept;
     void* object_address(std::string_view name) noexcept;
     std::span<void* const> getvars(std::string_view type, std::string_view base_type = {}) noexcept;
+    namespace detail {
+        // Compiler spelling is transport metadata, not an RTTI/process-local hash.
+        template<class T> constexpr std::string_view raw_type_name() noexcept {
+#if defined(_MSC_VER)
+            constexpr std::string_view signature = __FUNCSIG__;
+            constexpr auto marker = std::string_view{"raw_type_name<"};
+            constexpr auto first = signature.find(marker);
+            constexpr auto last = signature.rfind(">(void)");
+            static_assert(first != std::string_view::npos && last != std::string_view::npos && last > first + marker.size());
+            return signature.substr(first + marker.size(), last - first - marker.size());
+#elif defined(__clang__)
+            constexpr std::string_view signature = __PRETTY_FUNCTION__;
+            constexpr auto first = signature.find("T = ") + 4;
+            constexpr auto last = signature.rfind(']');
+            return signature.substr(first, last-first);
+#elif defined(__GNUC__)
+            constexpr std::string_view signature = __PRETTY_FUNCTION__;
+            constexpr auto first = signature.find("T = ") + 4;
+            constexpr auto last = signature.find(';',first);
+            return signature.substr(first,(last == std::string_view::npos ? signature.rfind(']') : last)-first);
+#else
+#error Unsupported compiler for SimTask typed API
+#endif
+        }
+        constexpr bool punctuation(char c) noexcept {
+            return c=='<' || c=='>' || c==',' || c=='[' || c==']' || c=='*' || c=='&' || c==':';
+        }
+        template<std::size_t N> struct normalized_name { std::array<char,N> bytes{}; std::size_t size=0; };
+        template<class T> consteval auto normalized_type_name() {
+            constexpr auto raw = raw_type_name<T>();
+            normalized_name<raw.size()*2+32> out;
+            auto append = [&](std::string_view text) { for(char c:text) out.bytes[out.size++]=c; };
+            for(std::size_t i=0;i<raw.size();) {
+                const bool boundary=i==0 || raw[i-1]==' ' || punctuation(raw[i-1]);
+                if(boundary) {
+                    bool skipped=false;
+                    for(auto prefix:{std::string_view{"struct "},std::string_view{"class "},std::string_view{"union "},std::string_view{"enum "}}) {
+                        if(raw.substr(i).starts_with(prefix)){i+=prefix.size();skipped=true;break;}
+                    }
+                    if(skipped)continue;
+                    if(raw.substr(i).starts_with("__int64")){append("long long");i+=7;continue;}
+                }
+                if(raw[i]==' ') {
+                    while(i<raw.size()&&raw[i]==' ')++i;
+                    if(out.size && i<raw.size() && !punctuation(out.bytes[out.size-1]) && !punctuation(raw[i]))append(" ");
+                    continue;
+                }
+                out.bytes[out.size++]=raw[i++];
+            }
+            return out;
+        }
+        template<class T> inline constexpr auto type_name_storage = normalized_type_name<T>();
+        template<class T> constexpr std::string_view type_key() noexcept {
+            return {type_name_storage<T>.bytes.data(),type_name_storage<T>.size};
+        }
+        // concrete empty means all objects exposing the requested view type.
+        std::vector<void*> typed_group(std::string_view concrete, std::string_view view,
+            std::size_t concrete_size, std::size_t view_size);
+    }
+
+    template<class T> constexpr std::uint64_t type_id() noexcept {
+        return block_type_id(detail::type_key<T>());
+    }
+
+    // One argument selects every matching view (including derived instances).
+    // Two arguments select one concrete type and return its Base subobjects.
+    // Typed pointer arrays are real T* arrays; never reinterpret void** as T**.
+    template<class T, class Base = void>
+    std::span<std::conditional_t<std::is_void_v<Base>,T,Base>* const> getvars() noexcept {
+        using View = std::conditional_t<std::is_void_v<Base>,T,Base>;
+        static_assert(!std::is_const_v<T> && !std::is_volatile_v<T> && !std::is_reference_v<T> && !std::is_array_v<T> && !std::is_pointer_v<T>);
+        static_assert(!std::is_const_v<View> && !std::is_volatile_v<View> && !std::is_reference_v<View> && !std::is_array_v<View> && !std::is_pointer_v<View>);
+        static_assert(std::is_void_v<Base> || std::is_same_v<T,View> || std::is_base_of_v<View,T>);
+        if(!SharedMemory()) return {};
+        try {
+            // Task host attaches once and exits before Project SHM is destroyed.
+            static const std::vector<View*> cache = [] {
+                const auto addresses = detail::typed_group(
+                    std::is_void_v<Base> ? std::string_view{} : detail::type_key<T>(),
+                    detail::type_key<View>(), std::is_void_v<Base> ? 0 : sizeof(T), sizeof(View));
+                std::vector<View*> result; result.reserve(addresses.size());
+                for(auto* address:addresses) result.push_back(static_cast<View*>(address));
+                return result;
+            }();
+            return cache;
+        } catch(...) { return {}; }
+    }
 }
 
 void TASKINIT();

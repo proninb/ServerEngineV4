@@ -1139,6 +1139,14 @@ json_decode_result decode_json_request(
             } else if (command == "START_TASK") {
                 request.kind =
                     server_request_kind::start_task;
+            } else if (command == "LOAD_TASKS") {
+                request.kind = server_request_kind::load_tasks;
+            } else if (command == "LOAD_TASK") {
+                request.kind = server_request_kind::load_task;
+            } else if (command == "UNLOAD_TASKS") {
+                request.kind = server_request_kind::unload_tasks;
+            } else if (command == "UNLOAD_TASK") {
+                request.kind = server_request_kind::unload_task;
             } else if (command == "SHUTDOWN") {
                 request.kind =
                     server_request_kind::shutdown;
@@ -1172,6 +1180,8 @@ json_decode_result decode_json_request(
             case server_request_kind::run_task:
             case server_request_kind::kill_task:
             case server_request_kind::start_task:
+            case server_request_kind::load_task:
+            case server_request_kind::unload_task:
                 if (!only(handler.seen, name_bit) ||
                     (handler.seen & name_bit) == 0 ||
                     handler.name_value.empty()) {
@@ -1320,6 +1330,8 @@ json_decode_result decode_json_request(
             case server_request_kind::step:
             case server_request_kind::run_tasks:
             case server_request_kind::kill_tasks:
+            case server_request_kind::load_tasks:
+            case server_request_kind::unload_tasks:
             case server_request_kind::shutdown:
                 if (!only(
                         handler.seen,

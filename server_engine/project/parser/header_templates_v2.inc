@@ -157,50 +157,6 @@ server_status header_parser_v2::parse_using(identity_ref scope) noexcept {
     const source_range alias_source{current()->source_offset, current()->source_length};
     status = consume();
     if (!succeeded(status)) return status;
-    bit_rule bits;
-    if (at(token_kind::l_bracket)) {
-        status = consume();
-        if (!succeeded(status)) return status;
-        status = expect(token_kind::l_bracket, "Expected '[[' for cw::bits");
-        if (!succeeded(status)) return status;
-        if (!at(token_kind::identifier) || input.spelling(*current()) != "cw")
-            return fail(parser_v2_failure_kind::syntax, "Expected cw::bits attribute");
-        status = consume();
-        if (!succeeded(status)) return status;
-        status = expect(token_kind::scope, "Expected '::' in cw::bits");
-        if (!succeeded(status)) return status;
-        if (!at(token_kind::identifier) || input.spelling(*current()) != "bits")
-            return fail(parser_v2_failure_kind::syntax, "Expected cw::bits attribute");
-        status = consume();
-        if (!succeeded(status)) return status;
-        status = expect(token_kind::l_paren, "Expected '(' after cw::bits");
-        if (!succeeded(status)) return status;
-        resolved_type result;
-        status = parse_type(scope, result);
-        if (!succeeded(status)) return status;
-        if (result.type != G.intrinsic(intrinsic_type::bool_type)) {
-            type_handle handle;
-            const auto* entry = G.named(result.type, handle) ? G.find(handle) : nullptr;
-            if (!entry || entry->kind == graph_type_kind::enumeration ||
-                entry->storage_intrinsic() != intrinsic_type::bool_type)
-                return fail(parser_v2_failure_kind::semantic, "cw::bits result type must be bool or a bool alias");
-            bits.result_alias = G.identity(handle);
-        }
-        status = expect(token_kind::comma, "Expected ',' in cw::bits");
-        if (!succeeded(status)) return status;
-        std::int64_t width = 0;
-        status = parse_integer_expression(width);
-        if (!succeeded(status)) return status;
-        if (width < 1 || width > 64)
-            return fail(parser_v2_failure_kind::semantic, "Invalid cw::bits count");
-        bits.bit_count = static_cast<std::uint8_t>(width);
-        status = expect(token_kind::r_paren, "Expected ')' after cw::bits");
-        if (!succeeded(status)) return status;
-        status = expect(token_kind::r_bracket, "Expected ']]' after cw::bits");
-        if (!succeeded(status)) return status;
-        status = expect(token_kind::r_bracket, "Expected ']]' after cw::bits");
-        if (!succeeded(status)) return status;
-    }
     status = expect(token_kind::assign, "Expected '=' in using alias");
     if (!succeeded(status)) return status;
     resolved_type type;
@@ -230,7 +186,7 @@ server_status header_parser_v2::parse_using(identity_ref scope) noexcept {
             return fail(parser_v2_failure_kind::semantic, "Using alias conflicts with a template name");
     const auto previous_alias = templates->derived_aliases.find(identity.value());
     if (derived_alias) {
-        if (bits.bit_count || G.find_type(identity) ||
+        if (G.find_type(identity) ||
             (previous_alias != templates->derived_aliases.end() && previous_alias->second != type.type))
             return fail(parser_v2_failure_kind::semantic, "Conflicting derived-type using alias");
         try { templates->derived_aliases.emplace(identity.value(), type.type); }
@@ -241,9 +197,7 @@ server_status header_parser_v2::parse_using(identity_ref scope) noexcept {
         return fail(parser_v2_failure_kind::semantic, "Using alias conflicts with a derived-type alias");
     const bool repeated = static_cast<bool>(G.find_type(identity));
     type_handle handle;
-    if (bits.bit_count > bit_storage_width(intrinsic))
-        return fail(parser_v2_failure_kind::semantic, "cw::bits exceeds the alias storage width");
-    status = G.define_intrinsic_alias(identity, intrinsic, handle, true, bits);
+    status = G.define_intrinsic_alias(identity, intrinsic, handle, true);
     if (!succeeded(status)) return fail(parser_v2_failure_kind::semantic, "Conflicting using alias");
     if (repeated && warnings) {
         try { warnings->push_back({parser_warning_kind::duplicate_alias, file, alias_source,

@@ -387,22 +387,14 @@ server_status graph::define_enum(identity_ref identity, intrinsic_type underlyin
     return server_status::success;
 }
 
-server_status graph::define_intrinsic_alias(identity_ref identity, intrinsic_type intrinsic_value, type_handle& output, bool nominal, bit_rule bits) noexcept {
+server_status graph::define_intrinsic_alias(identity_ref identity, intrinsic_type intrinsic_value, type_handle& output, bool nominal) noexcept {
     if (intrinsic_value < intrinsic_type::bool_type || intrinsic_value > intrinsic_type::long_double_type) {
         return server_status::project_configuration_invalid;
-    }
-    if ((!nominal && bits.bit_count) || bits.bit_count > bit_storage_width(intrinsic_value))
-        return server_status::project_configuration_invalid;
-    if (bits.result_alias) {
-        const auto* result = find(find_type(bits.result_alias));
-        if (!bits.bit_count || !result || result->kind == graph_type_kind::enumeration ||
-            result->storage_intrinsic() != intrinsic_type::bool_type)
-            return server_status::project_configuration_invalid;
     }
     output = find_type(identity);
     if (output) {
         const auto* entry = find(output);
-        return entry && entry->bits() == bits && entry->kind == (nominal ? graph_type_kind::nominal_scalar : graph_type_kind::intrinsic_alias) && entry->storage_intrinsic() == intrinsic_value
+        return entry && entry->kind == (nominal ? graph_type_kind::nominal_scalar : graph_type_kind::intrinsic_alias) && entry->storage_intrinsic() == intrinsic_value
             ? server_status::success : server_status::project_configuration_invalid;
     }
     auto status = declare_record(identity, graph_record_kind::struct_type, output);
@@ -411,9 +403,7 @@ server_status graph::define_intrinsic_alias(identity_ref identity, intrinsic_typ
     if (!succeeded(status)) { return status; }
     auto& entry = types[output.value() - 1];
     entry.kind = nominal ? graph_type_kind::nominal_scalar : graph_type_kind::intrinsic_alias;
-    entry.flags = graph_type_defined | (static_cast<std::uint16_t>(intrinsic_value) << 8) |
-        (static_cast<std::uint16_t>(bits.bit_count) << 1);
-    if (bits.bit_count) entry.members.begin = bits.result_alias.value();
+    entry.flags = graph_type_defined | (static_cast<std::uint16_t>(intrinsic_value) << 8);
     return server_status::success;
 }
 
@@ -2738,14 +2728,6 @@ bool graph::resolve_endpoint_path(
             break;
         }
 
-        case endpoint_path_step_kind::bit_index: {
-            type_handle owner;
-            const auto* entry = named(current_type, owner) ? find(owner) : nullptr;
-            if (!entry || step.value >= entry->bits().bit_count) return false;
-            const auto result = entry->bits().result_alias;
-            current_type = result ? named(find_type(result)) : intrinsic(intrinsic_type::bool_type);
-            break;
-        }
         case endpoint_path_step_kind::array_index:
             if (!derived(
                     current_type,
@@ -3695,7 +3677,7 @@ server_status graph::add_resolved_initialization(
     if (!scalar_initialization_target(target_type))
         return server_status::project_configuration_invalid;
 
-    return upsert_initialization(target, target_type, value, replaced, false);
+    return upsert_initialization(target, value, replaced, false);
 }
 
 server_status graph::apply_resolved_initialization(
@@ -3777,41 +3759,15 @@ server_status graph::add_resolved_initializations(
     } catch (...) { return server_status::io_error; }
     for (const auto& record : records) {
         bool replaced = false;
-        status = upsert_initialization(record.target, target_type, record.value, replaced, true);
+        status = upsert_initialization(record.target, record.value, replaced, true);
         if (!succeeded(status)) return status;
         any_replaced |= replaced;
     }
     return server_status::success;
 }
 
-void graph::move_overlapping_initialization_to_end(
-    std::uint32_t position, type_ref target_type) noexcept {
-    if (position == object_initializations.size()) return;
-    const auto endpoint = object_initializations[position - 1].target.member;
-    const auto steps = endpoint.is_path() ? endpoint_path_steps(endpoint.path())
-        : std::span<const endpoint_path_step>{};
-    const bool bit = !steps.empty() && steps.back().kind == endpoint_path_step_kind::bit_index;
-    type_handle owner;
-    const auto* entry = named(target_type, owner) ? find(owner) : nullptr;
-    if (!bit && (!entry || !entry->bits().bit_count)) return;
-
-    // A whole scalar and its bit paths overlap. Keep the final write to each
-    // distinct endpoint in source order even when that endpoint is repeated.
-    auto begin = object_initializations.begin() + (position - 1);
-    std::rotate(begin, begin + 1, object_initializations.end());
-    const auto mask = initialization_target_index.size() - 1;
-    for (auto it = begin; it != object_initializations.end(); ++it) {
-        const auto key = link_target_key(it->target);
-        auto index = static_cast<std::size_t>(mix64(key)) & mask;
-        while (initialization_target_index[index].key != key)
-            index = (index + 1) & mask;
-        initialization_target_index[index].position =
-            static_cast<std::uint32_t>(it - object_initializations.begin() + 1);
-    }
-}
-
 server_status graph::upsert_initialization(
-    object_endpoint target, type_ref target_type, construction_value value,
+    object_endpoint target, construction_value value,
     bool& replaced, bool capacity_prepared) noexcept {
     CW_SOURCE_PROFILE(initializations);
     replaced = false;
@@ -3850,7 +3806,6 @@ server_status graph::upsert_initialization(
             value.kind != construction_kind::byte_patch ||
             (current.value.operand & value.operand) != 0;
         current.value = merge_byte_patch(current.value, value);
-        move_overlapping_initialization_to_end(existing, target_type);
 
         return server_status::success;
     }

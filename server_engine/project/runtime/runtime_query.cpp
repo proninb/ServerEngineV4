@@ -1,6 +1,7 @@
 #include "runtime_query.hpp"
 #include "runtime_system.hpp"
 #include "../task/runtime/task_variables.hpp"
+#include "../task/runtime/task_compact_catalog.hpp"
 
 #include <array>
 #include <charconv>
@@ -10,6 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <chrono>
+#include <cstdio>
+#include <exception>
 #include <limits>
 #include <new>
 #include <string>
@@ -18,6 +22,7 @@
 #include <vector>
 
 namespace cw::server {
+namespace { struct runtime_scalar_location { std::uint64_t offset = 0; std::uint8_t size = 0; }; }
 namespace {
 
 enum class member_search_result : std::uint8_t {
@@ -1114,11 +1119,6 @@ read_runtime_system_value(
             type = derived.child;
         }
 
-        if (step.kind == endpoint_path_step_kind::bit_index) {
-            output.push_back('.');
-            output += std::to_string(step.value);
-            return local + 1 == path.steps.count;
-        }
         if (step.kind !=
                 endpoint_path_step_kind::array_index ||
             !project.derived(
@@ -2259,7 +2259,7 @@ static runtime_query_result resolve_runtime_value(
     std::span<const std::byte> runtime,
     std::string_view name,
     runtime_value& output,
-    task_runtime::variable_catalog_entry* location, bool* writable = nullptr) noexcept {
+    runtime_scalar_location* location, bool* writable = nullptr) noexcept {
 
     output = {};
 
@@ -2406,28 +2406,6 @@ static runtime_query_result resolve_runtime_value(
             type_entry owner_type;
             if (!project.type(owner, owner_type)) return runtime_query_result::invalid_runtime;
             const auto component = name.substr(begin, end - begin);
-            if (const auto rule = owner_type.bits(); rule.bit_count) {
-                unsigned bit = 0;
-                const auto parsed = std::from_chars(component.data(), component.data() + component.size(), bit);
-                if (next != std::string_view::npos || parsed.ec != std::errc{} ||
-                    parsed.ptr != component.data() + component.size() || bit >= rule.bit_count)
-                    return runtime_query_result::not_found;
-                std::uint8_t size = 0;
-                if (!bindings.intrinsic_size(owner_type.storage_intrinsic(), size) || bit / 8 >= size)
-                    return runtime_query_result::invalid_runtime;
-                std::uint64_t bits = 0;
-                const auto read = read_native_bits(runtime, offset, size, bits);
-                if (read != runtime_query_result::success) return read;
-                if (location) {
-                    location->offset = offset;
-                    location->size = size;
-                    location->bit = static_cast<std::uint8_t>(bit);
-                }
-                output.type = intrinsic_type::bool_type;
-                output.size = 1;
-                output.bits = (bits >> bit) & 1;
-                return runtime_query_result::success;
-            }
             if (owner_type.kind != graph_type_kind::record) return runtime_query_result::unsupported_type;
             const auto index = component.find('[');
             const auto string = project.find_string(component.substr(0, index));
@@ -2562,7 +2540,6 @@ static runtime_query_result resolve_runtime_value(
     if (location) {
         location->offset = offset;
         location->size = size;
-        location->bit = task_runtime::no_bit;
     }
     output.type = intrinsic;
     output.size = size;
@@ -2575,30 +2552,7 @@ static runtime_query_result resolve_runtime_value(
 static runtime_query_result locate_runtime_value(const compiled_project_view& project,
     const runtime_binding_index& bindings, std::span<const std::byte> runtime,
     std::string_view name, runtime_value& output,
-    task_runtime::variable_catalog_entry* location, bool* writable) noexcept {
-    if (name.find_first_of(".[") == std::string_view::npos) {
-        try {
-            object_handle object;
-            object_entry entry;
-            if (resolve_object(project, name, object) == runtime_query_result::success &&
-                project.object(object, entry)) {
-                const auto path = project.find_endpoint_path(entry.type, {});
-                const auto link = path ? project.find_link_target(
-                    {project.identity(object), endpoint_ref::from_path(path)}) : link_handle{};
-                link_record alias;
-                std::uint8_t bit = 0;
-                if (link && project.link(link, alias) && project.bit_endpoint(alias.source.member, bit)) {
-                    std::string source;
-                    std::vector<identity_ref> scratch;
-                    if (!format_endpoint_name(project, alias.source, source, scratch))
-                        return runtime_query_result::invalid_runtime;
-                    return resolve_runtime_value(project, bindings, runtime, source, output, location, writable);
-                }
-            }
-        } catch (...) {
-            return runtime_query_result::invalid_runtime;
-        }
-    }
+    runtime_scalar_location* location, bool* writable) noexcept {
     return resolve_runtime_value(project, bindings, runtime, name, output, location, writable);
 }
 
@@ -2671,22 +2625,14 @@ bool parse_runtime_value(std::string_view text, runtime_value& value) noexcept {
 runtime_query_result set_runtime_value(const compiled_project_view& project,
     const runtime_binding_index& bindings, std::span<std::byte> runtime,
     std::string_view name, std::string_view input, runtime_value& output) noexcept {
-    task_runtime::variable_catalog_entry location{};
+    runtime_scalar_location location{};
     bool writable = true;
     const auto found = locate_runtime_value(project, bindings, runtime, name, output, &location, &writable);
     if (found != runtime_query_result::success) return found;
     if (!writable) return runtime_query_result::unsupported_type;
     if (!parse_runtime_value(input, output)) return runtime_query_result::invalid_input;
     auto* target = runtime.data() + location.offset;
-    if (location.bit != task_runtime::no_bit) {
-        auto& byte = reinterpret_cast<std::uint8_t*>(target)[location.bit / 8];
-        const auto mask = static_cast<std::uint8_t>(1u << (location.bit % 8));
-        std::atomic_ref cell{byte};
-        if (output.bits) cell.fetch_or(mask, std::memory_order_relaxed);
-        else cell.fetch_and(static_cast<std::uint8_t>(~mask), std::memory_order_relaxed);
-    } else {
-        std::memcpy(target, &output.bits, location.size);
-    }
+    std::memcpy(target, &output.bits, location.size);
     return runtime_query_result::success;
 }
 
@@ -2738,336 +2684,166 @@ static std::string cpp_specialization_key(std::string_view text,
     return text.empty() ? key : std::string{};
 }
 
+// VAR3: keep the graph's root order and one reusable shape per type_ref.
+std::string_view task_catalog_producer_revision() noexcept {
+    return __DATE__ " " __TIME__;
+}
+
 bool build_task_variable_catalog(const compiled_project_view& project,
     const runtime_binding_index& bindings, std::span<const std::byte> runtime,
-    std::vector<std::byte>& output) noexcept {
+    std::vector<std::byte>& output, bool audit) noexcept {
     using namespace task_runtime;
+    namespace cc = task_runtime::compact;
+    const char* stage = "init";
+    using catalog_clock = std::chrono::steady_clock;
+    auto phase_start = audit ? catalog_clock::now() : catalog_clock::time_point{};
+    const auto phase = [&](const char* next) noexcept {
+        if (audit) {
+            const auto now = catalog_clock::now();
+            std::fprintf(stderr, "TASK_CATALOG_PHASE name=%s ms=%.3f\n", stage,
+                std::chrono::duration<double,std::milli>(now-phase_start).count());
+            phase_start = now;
+        }
+        stage = next;
+    };
+    std::uint32_t handle_value = 0, type_raw = 0;
+    output.clear();
     try {
-        std::vector<variable_catalog_entry> entries;
-        std::string names;
-        std::string name, source;
+        std::string names, name, source, detail;
         std::vector<identity_ref> scratch;
-        auto add = [&](std::string_view spelling, variable_catalog_entry entry) {
-            if (spelling.size() > UINT32_MAX - names.size()) return false;
-            entry.name_offset = static_cast<std::uint32_t>(names.size());
-            entry.name_size = static_cast<std::uint32_t>(spelling.size());
-            names.append(spelling);
-            entries.push_back(entry);
-            return true;
+        std::vector<cc::shape> shapes;
+        std::vector<cc::edge> edges;
+        std::vector<cc::root> roots;
+        std::unordered_map<std::string, cc::slice> interned;
+        std::unordered_map<std::uint32_t,std::uint32_t> ids;
+        const auto fail = [&](const char* reason) noexcept {
+            if(audit) std::fprintf(stderr,"TASK_CATALOG_FAILURE stage=%s reason=%s handle=%u type_raw=%u names_bytes=%zu roots=%zu shapes=%zu edges=%zu\n  name=%s\n  source=%s\n  detail=%s\n",
+                stage,reason,handle_value,type_raw,names.size(),roots.size(),shapes.size(),edges.size(),name.c_str(),source.c_str(),detail.c_str());
+            return false;
         };
-        for (std::size_t index = 0; index < project.object_count(); ++index) {
-            const auto handle = project.object_at(index);
-            if (!handle) continue;
-            object_entry object;
-            if (!project.object(handle, object) ||
-                !qualified_identity_name(project, project.identity(handle), name, scratch)) return false;
-            variable_catalog_entry entry{};
-            type_entry scalar;
-            const auto type = object.type;
-            auto storage = intrinsic_type::none;
-            if (type.kind() == type_ref_kind::intrinsic) {
-                storage = static_cast<intrinsic_type>(type.payload());
-            } else if (type.kind() == type_ref_kind::named &&
-                       project.type(project.type_location(type), scalar)) {
-                storage = scalar.storage_intrinsic();
-                entry.bit_count = scalar.bits().bit_count;
-            }
-            if (!bindings.intrinsic_size(storage, entry.size)) continue;
-            if (!bindings.object_offset(handle, entry.offset) ||
-                entry.offset > runtime.size() || entry.size > runtime.size() - entry.offset) return false;
-            entry.bit = no_bit;
-            if (!add(name, entry)) return false;
-        }
-        for (std::size_t index = 0; index < project.link_count(); ++index) {
-            const auto handle = project.link_at(index);
-            if (!handle) continue;
-            link_record link;
-            if (!project.link(handle, link)) return false;
-            std::uint8_t bit = 0;
-            if (!project.bit_endpoint(link.source.member, bit)) continue;
-            if (!format_endpoint_name(project, link.target, name, scratch) ||
-                !format_endpoint_name(project, link.source, source, scratch)) return false;
-            runtime_value ignored;
-            variable_catalog_entry entry{};
-            if (resolve_runtime_value(project, bindings, runtime, source, ignored, &entry) !=
-                runtime_query_result::success || !entry.size || entry.bit != bit ||
-                !add(name, entry) || !add(source, entry)) return false;
-        }
-        using string_slice = std::pair<std::uint32_t, std::uint32_t>;
-        std::vector<task_object_catalog_entry> objects;
-        std::unordered_map<std::uint32_t, string_slice> type_names;
-        const auto store_name = [&](std::string_view spelling, string_slice& slice) {
-            if (spelling.size() > UINT32_MAX - names.size()) return false;
-            slice = {static_cast<std::uint32_t>(names.size()), static_cast<std::uint32_t>(spelling.size())};
-            names.append(spelling);
-            return true;
+        const auto store = [&](std::string_view spelling, cc::slice& slice) {
+            if(spelling.empty()){slice={};return true;}
+            std::string key(spelling);
+            if(const auto it=interned.find(key);it!=interned.end()){slice=it->second;return true;}
+            if(spelling.size()>UINT32_MAX-names.size())return false;
+            slice={static_cast<std::uint32_t>(names.size()),static_cast<std::uint32_t>(spelling.size())};
+            names.append(key); interned.emplace(std::move(key),slice); return true;
         };
-        const auto store_type = [&](type_ref type, string_slice& slice) {
-            if (auto found = type_names.find(type.value()); found != type_names.end()) {
-                slice = found->second;
-                return true;
-            }
+        const auto text=[&](cc::slice s){return std::string_view(names).substr(s.offset,s.size);};
+        phase("alias_storage");
+        std::map<std::string,std::string_view> alias_storage;
+        for(std::size_t i=0;i<project.type_count();++i){
+            const auto h=project.type_at(i);type_entry t;std::string key;
+            if(!h || !project.type(h,t) || (t.kind!=graph_type_kind::intrinsic_alias && t.kind!=graph_type_kind::nominal_scalar) || !qualified_identity_name(project,project.identity(h),key,scratch))continue;
+            if(const auto* intrinsic=intrinsic_type_name(t.storage_intrinsic()))alias_storage.emplace(std::move(key),intrinsic);
+        }
+        const std::unordered_map<std::string_view,std::string_view> aliases(alias_storage.begin(),alias_storage.end());
+        std::unordered_map<std::uint64_t,std::string> type_keys;
+        std::uint8_t ref_size=0;std::uint64_t target_base=0;
+        if(!bindings.reference_layout(ref_size,target_base))return fail("reference_layout");
+        if(target_base && target_base!=reinterpret_cast<std::uintptr_t>(runtime.data()))return fail("non_fixed_direct");
+        const auto describe=[&](auto&& self,type_ref type,std::uint32_t& id,unsigned depth)->bool{
+            type_raw=type.value();
+            if(!type || depth>=128)return fail("shape_depth_or_type");
+            if(auto it=ids.find(type.value());it!=ids.end()){id=it->second;return true;}
+            if(shapes.size()>=cc::none)return fail("shape_count");
+            id=static_cast<std::uint32_t>(shapes.size());ids.emplace(type.value(),id);shapes.emplace_back();
+            cc::shape s;
             std::string spelling;
-            if (!format_type_name(project, type, spelling, scratch) || !store_name(spelling, slice)) return false;
-            type_names.emplace(type.value(), slice);
-            return true;
-        };
-        const auto extent = [&](auto&& self, type_ref type, runtime_offset& size, unsigned depth) -> bool {
-            if (depth >= 128) return false;
-            type_handle handle;
-            if (project.named(type, handle)) return bindings.record_size(handle, size);
-            if (type.kind() == type_ref_kind::intrinsic) {
-                std::uint8_t bytes;
-                if (!bindings.intrinsic_size(static_cast<intrinsic_type>(type.payload()), bytes)) return false;
-                size = bytes;
-                return true;
-            }
-            derived_type_record shape;
-            if (!project.derived(type, shape)) return false;
-            if (shape.kind == derived_type_kind::pointer ||
-                shape.kind == derived_type_kind::lvalue_reference || shape.kind == derived_type_kind::rvalue_reference) {
-                std::uint8_t bytes;
-                std::uint64_t unused;
-                if (!bindings.reference_layout(bytes, unused)) return false;
-                size = bytes;
-                return true;
-            }
-            if (!self(self, shape.child, size, depth + 1)) return false;
-            if (shape.kind == derived_type_kind::bounded_array) {
-                if (!size || shape.payload > UINT64_MAX / size) return false;
-                size *= shape.payload;
-            }
-            return true;
-        };
-        struct block_instance {
-            runtime_offset address;
-            runtime_offset order;
-            std::uint32_t concrete_type;
-            std::uint64_t type_id = 0;
-        };
-        std::vector<block_instance> blocks;
-        std::string object_path;
-        const auto walk = [&](auto&& self, type_ref type, runtime_offset offset,
-            string_slice label, string_slice concrete, bool base, unsigned depth,
-            std::int32_t array_origin_value = 0, bool indexed_member = false, runtime_offset whole = 0) -> bool {
-            if (depth >= 128 || offset >= runtime.size()) return false;
-            derived_type_record shape;
-            if (project.derived(type, shape) &&
-                (shape.kind == derived_type_kind::lvalue_reference || shape.kind == derived_type_kind::rvalue_reference)) {
-                if (normalize_location(project, bindings, runtime, type, offset) != runtime_query_result::success)
-                    return true;
-                string_slice alias;
-                if (!store_name(object_path, alias)) return false;
-                objects.push_back({offset, alias.first, alias.second, 0, 0, 0, 0});
-                return true;
-            }
-            if (project.derived(type, shape) &&
-                (shape.kind == derived_type_kind::const_qualified || shape.kind == derived_type_kind::volatile_qualified))
-                return self(self, shape.child, offset, label, concrete, base, depth + 1);
-            string_slice view;
-            if (!store_type(type, view)) return false;
-            if (!base) {
-                if (!store_name(object_path, label)) return false;
-                concrete = view;
-            }
-            if (!base) whole = offset;
-            if (std::string_view(names).substr(view.first, view.second) == "U_BLOCK")
-                blocks.push_back({whole, offset, concrete.first});
-            objects.push_back({offset, label.first, label.second, concrete.first, concrete.second, view.first, view.second});
-            type_handle record;
-            type_entry entry;
-            const auto path_size = object_path.size();
-            if (project.named(type, record) && project.type(record, entry) && entry.kind == graph_type_kind::record) {
-                for (std::uint32_t i = 0; i < entry.bases.count; ++i) {
-                    base_record parent;
-                    record_offset relative;
-                    const auto slot = entry.bases.begin + i;
-                    if (!project.base_at(slot, parent) || !bindings.base_offset(slot, relative) ||
-                        !self(self, project.named(project.find_type(parent.type)), offset + relative, label, concrete, true, depth + 1, 0, false, whole))
-                        return false;
+            if(!format_type_name(project,type,spelling,scratch)||!store(spelling,s.name))return fail("type_name");
+            detail=spelling;
+            auto key=spelling;
+            if(spelling.find('<')!=std::string::npos){key=cpp_specialization_key(spelling,aliases);if(key.empty()||!store(key,s.cpp))return fail("specialization_key");}
+            if (s.cpp.size == 0) {
+                if (auto alias = aliases.find(spelling); alias != aliases.end() && alias->second != spelling) {
+                    if (!store(alias->second, s.cpp)) return fail("scalar_cpp_key");
                 }
-                for (std::uint32_t i = 0; i < entry.members.count; ++i) {
-                    member_record member;
-                    record_offset relative;
-                    if (!project.member(record, i, member) || !bindings.member_offset(entry.members.begin + i, relative))
-                        return false;
-                    object_path.push_back('.');
-                    object_path.append(project.string(member.name));
-                    const bool indexed = entry.index_member_slot() == i + 1;
-                    if (!self(self, member.type, offset + relative, {}, {}, false, depth + 1,
-                        indexed ? array_origin(member.reserved) : 0, indexed)) return false;
-                    object_path.resize(path_size);
-                }
-            } else if (project.derived(type, shape) && shape.kind == derived_type_kind::bounded_array) {
-                runtime_offset stride;
-                if (!extent(extent, shape.child, stride, 0) || !stride ||
-                    shape.payload > (runtime.size() - offset) / stride) return false;
-                if (indexed_member) {
-                    const std::string original = object_path;
-                    const auto parent_size = object_path.rfind('.');
-                    if (parent_size == std::string::npos) return false;
-                    for (std::uint64_t i = 0; i < shape.payload; ++i) {
-                        object_path.resize(parent_size);
-                        object_path += '[' + std::to_string(static_cast<std::int64_t>(i) + array_origin_value) + ']';
-                        if (!self(self, shape.child, offset + i * stride, {}, {}, false, depth + 1)) return false;
+            }
+            s.type_id=task_object_name_hash(key);
+            auto [it,inserted]=type_keys.try_emplace(s.type_id,key);
+            if(!inserted && it->second!=key)return fail("block_type_hash_collision");
+            type_handle named;
+            derived_type_record d;
+            std::vector<cc::edge> local;
+            if(type.kind()==type_ref_kind::intrinsic){
+                if(bindings.intrinsic_size(static_cast<intrinsic_type>(type.payload()),s.scalar))s.bytes=s.scalar;
+            }else if(project.named(type,named)){
+                type_entry t;if(!project.type(named,t))return fail("named_shape");
+                if(t.kind==graph_type_kind::record){
+                    s.form=cc::kind::record;
+                    // Incomplete types may occur behind references. They have no physical fields.
+                    if(t.defined() && !bindings.record_size(named,s.bytes))return fail("record_size");
+                    local.reserve(static_cast<std::size_t>(t.bases.count)+t.members.count);
+                    for(std::uint32_t i=0;i<t.bases.count;++i){
+                        base_record b;record_offset off;cc::edge e;e.base=1;
+                        if(!project.base_at(t.bases.begin+i,b)||!bindings.base_offset(t.bases.begin+i,off))return fail("base_layout");
+                        e.offset=off;if(!self(self,project.named(project.find_type(b.type)),e.child,depth+1))return false;local.push_back(e);
                     }
-                    object_path = original;
-                } else {
-                    for (std::uint64_t i = 0; i < shape.payload; ++i) {
-                        object_path += '[' + std::to_string(i) + ']';
-                        if (!self(self, shape.child, offset + i * stride, {}, {}, false, depth + 1)) return false;
-                        object_path.resize(path_size);
+                    for(std::uint32_t i=0;i<t.members.count;++i){
+                        member_record m;record_offset off;cc::edge e;
+                        if(!project.member(named,i,m)||!bindings.member_offset(t.members.begin+i,off)||!store(project.string(m.name),e.name))return fail("member_layout");
+                        e.offset=off;e.indexed=t.index_member_slot()==i+1;e.origin=e.indexed?array_origin(m.reserved):0;
+                        if(!self(self,m.type,e.child,depth+1))return false;local.push_back(e);
                     }
+                }else{
+                    if(bindings.intrinsic_size(t.storage_intrinsic(),s.scalar))s.bytes=s.scalar;
+                    else (void)bindings.record_size(named,s.bytes);
                 }
-            }
-            return true;
-        };
-        for (std::size_t i = 0; i < project.object_count(); ++i) {
-            const auto handle = project.object_at(i);
-            if (!handle) continue;
-            object_entry object;
-            runtime_offset offset;
-            if (!project.object(handle, object) || !bindings.object_offset(handle, offset) ||
-                !qualified_identity_name(project, project.identity(handle), object_path, scratch) ||
-                !walk(walk, object.type, offset, {}, {}, false, 0)) return false;
-        }
-        if (entries.size() > UINT32_MAX || objects.size() > UINT32_MAX) return false;
-        std::map<std::string, std::string_view> alias_storage;
-        for (std::size_t i = 0; i < project.type_count(); ++i) {
-            const auto handle = project.type_at(i);
-            type_entry type;
-            std::string name;
-            if (!handle || !project.type(handle, type) ||
-                (type.kind != graph_type_kind::intrinsic_alias && type.kind != graph_type_kind::nominal_scalar) ||
-                !qualified_identity_name(project, project.identity(handle), name, scratch)) continue;
-            if (const auto* intrinsic = intrinsic_type_name(type.storage_intrinsic()))
-                alias_storage.emplace(std::move(name), intrinsic);
-        }
-        std::unordered_map<std::string_view, std::string_view> aliases(alias_storage.begin(), alias_storage.end());
-        std::unordered_map<std::uint32_t, string_slice> cpp_names;
-        for (const auto& [id, slice] : type_names) {
-            const auto name = std::string_view(names).substr(slice.first, slice.second);
-            if (name.find('<') == std::string_view::npos) continue;
-            const auto key = cpp_specialization_key(name, aliases);
-            string_slice spelling;
-            if (key.empty() || !store_name(key, spelling)) return false;
-            cpp_names.emplace(slice.first, spelling);
-        }
-        string_slice cpp_view, block_type, typed_view;
-        if (!store_name("@cpp", cpp_view) || !store_name("U_BLOCK", block_type) ||
-            !store_name("@typed", typed_view)) return false;
-        const auto spelling = [&](std::uint32_t start, std::uint32_t length) {
-            return std::string_view(names).substr(start, length);
-        };
-        // Keep at least one empty bucket and preserve the first physical/alias entry.
-        std::size_t slot_count = 1;
-        while (slot_count < objects.size() + objects.size() / 2 + 1) slot_count *= 2;
-        if (slot_count > UINT32_MAX) return false;
-        std::vector<std::uint32_t> slots(slot_count);
-        using group_key = std::pair<std::string_view, std::string_view>;
-        struct group_data {
-            string_slice type;
-            string_slice view;
-            std::vector<std::uint64_t> offsets;
-        };
-        std::map<group_key, group_data> groups;
-        const auto add_group = [&](group_key key, string_slice type, string_slice view, std::uint64_t offset) {
-            auto it = groups.try_emplace(key, group_data{type, view, {}}).first;
-            it->second.offsets.push_back(offset);
-        };
-        for (std::size_t i = 0; i < objects.size(); ++i) {
-            const auto& entry = objects[i];
-            const auto type = spelling(entry.type_offset, entry.type_size);
-            const auto view = spelling(entry.view_offset, entry.view_size);
-            if (type == view) {
-                const auto object_name = spelling(entry.name_offset, entry.name_size);
-                auto slot = task_object_name_hash(object_name) & (slot_count - 1);
-                while (slots[slot]) {
-                    const auto& previous = objects[slots[slot] - 1];
-                    if (object_name == spelling(previous.name_offset, previous.name_size)) break;
-                    slot = (slot + 1) & (slot_count - 1);
+            }else if(project.derived(type,d)){
+                switch(d.kind){
+                case derived_type_kind::pointer:s.bytes=ref_size;break;
+                case derived_type_kind::lvalue_reference:case derived_type_kind::rvalue_reference:
+                    s.form=cc::kind::reference;s.bytes=ref_size;
+                    if(!self(self,d.child,s.child,depth+1))return false;break;
+                case derived_type_kind::const_qualified:case derived_type_kind::volatile_qualified:
+                    s.form=cc::kind::qualified;if(!self(self,d.child,s.child,depth+1))return false;
+                    s.bytes=shapes[s.child].bytes;break;
+                case derived_type_kind::bounded_array:
+                    s.form=cc::kind::array;s.count=d.payload;if(!self(self,d.child,s.child,depth+1))return false;
+                    break; // physical extent resolved after all descriptors exist
+                case derived_type_kind::unbounded_array:break;
                 }
-                if (!slots[slot]) slots[slot] = static_cast<std::uint32_t>(i + 1);
+            }else return fail("unknown_shape");
+            if(local.size()>cc::none-edges.size())return fail("edge_count");
+            s.first=static_cast<std::uint32_t>(edges.size());s.edges=static_cast<std::uint32_t>(local.size());
+            edges.insert(edges.end(),local.begin(),local.end());shapes[id]=s;return true;
+        };
+        phase("root_shapes");
+        roots.reserve(project.object_count());
+        for(std::size_t i=0;i<project.object_count();++i){
+            const auto h=project.object_at(i);if(!h)continue;handle_value=h.value();
+            object_entry o;cc::root r;
+            if(!project.object(h,o)||!bindings.object_offset(h,r.offset)||r.offset>=runtime.size()||!qualified_identity_name(project,project.identity(h),name,scratch)||!store(name,r.name))return fail("root_layout");
+            if(!describe(describe,o.type,r.type,0))return false;
+            roots.push_back(r);
+        }
+        // Reference recursion can encounter a placeholder while describing a
+        // qualified type. Resolve its physical size now, without following refs.
+        phase("shape_extents");
+        std::vector<std::uint8_t> state(shapes.size());
+        const auto fix_extent=[&](auto&& self,std::uint32_t i,unsigned depth)->bool{
+            if(depth>=128 || i>=shapes.size())return false;
+            if(state[i])return state[i]==2;state[i]=1;auto& s=shapes[i];
+            if(s.form==cc::kind::qualified||s.form==cc::kind::array){
+                if(!self(self,s.child,depth+1))return false;
+                s.bytes=shapes[s.child].bytes;
+                if(s.form==cc::kind::array){if(!s.bytes||s.count>UINT64_MAX/s.bytes)return false;s.bytes*=s.count;}
             }
-            if (type.empty()) continue;
-            const string_slice concrete{entry.type_offset, entry.type_size};
-            const string_slice base{entry.view_offset, entry.view_size};
-            if (type == view) {
-                add_group({}, {}, {}, entry.offset);
-                add_group({type, {}}, concrete, {}, entry.offset);
-                if (const auto cpp = cpp_names.find(entry.type_offset); cpp != cpp_names.end())
-                    add_group({spelling(cpp->second.first, cpp->second.second), "@cpp"},
-                        cpp->second, cpp_view, entry.offset);
-            }
-            add_group({{}, view}, {}, base, entry.offset);
-            add_group({type, view}, concrete, base, entry.offset);
-        }
-        auto& typed_words = groups.try_emplace({"U_BLOCK", "@typed"},
-            group_data{block_type, typed_view, {}}).first->second.offsets;
-        typed_words.reserve(blocks.size() * 3);
-        std::unordered_map<std::uint32_t, std::uint64_t> block_ids;
-        std::unordered_map<std::uint64_t, std::string_view> block_keys;
-        for (const auto& [id, plc] : type_names) {
-            const auto cpp = cpp_names.find(plc.first);
-            const auto key = cpp == cpp_names.end() ? plc : cpp->second;
-            const auto text = spelling(key.first, key.second);
-            const auto hash = task_object_name_hash(text);
-            const auto [it, inserted] = block_keys.try_emplace(hash, text);
-            if (!inserted && it->second != text) return false;
-            block_ids.emplace(plc.first, hash);
-        }
-        for (auto& block : blocks) block.type_id = block_ids.at(block.concrete_type);
-        std::stable_sort(blocks.begin(), blocks.end(), [](const auto& lhs, const auto& rhs) {
-            return lhs.type_id < rhs.type_id;
-        });
-        for (const auto& block : blocks) {
-            typed_words.push_back(block.address);
-            typed_words.push_back(block.order);
-            typed_words.push_back(block.type_id);
-        }
-        if (groups.size() > UINT32_MAX) return false;
-
-        const auto table_size = entries.size() * sizeof(variable_catalog_entry);
-        const auto names_offset = sizeof(variable_catalog_header) + table_size;
-        const auto index_offset = names_offset + names.size();
-        const auto slots_size = slots.size() * sizeof(slots.front());
-        const auto groups_size = groups.size() * sizeof(task_object_index_group);
-        std::uint64_t offset_count = 0;
-        for (const auto& [key, group] : groups) offset_count += group.offsets.size();
-        const auto object_table_offset = index_offset + sizeof(task_object_index_header) +
-            slots_size + groups_size + offset_count * sizeof(std::uint64_t) + sizeof(std::uint64_t);
-        const auto object_table_size = objects.size() * sizeof(task_object_catalog_entry);
-        output.resize(object_table_offset + object_table_size + sizeof(task_object_catalog_footer));
-        const variable_catalog_header header{variable_catalog_magic,
-            static_cast<std::uint32_t>(entries.size()), output.size()};
-        const task_object_catalog_footer footer{object_table_offset,
-            static_cast<std::uint32_t>(objects.size()), task_object_catalog_magic};
-        const task_object_index_header index{task_object_index_magic, offset_count,
-            static_cast<std::uint32_t>(slots.size()), static_cast<std::uint32_t>(groups.size())};
-        std::memcpy(output.data(), &header, sizeof header);
-        if (table_size) std::memcpy(output.data() + sizeof header, entries.data(), table_size);
-        if (!names.empty()) std::memcpy(output.data() + names_offset, names.data(), names.size());
-        std::memcpy(output.data() + index_offset, &index, sizeof index);
-        auto* groups_out = output.data() + index_offset + sizeof index + slots_size;
-        std::memcpy(groups_out - slots_size, slots.data(), slots_size);
-        auto* offsets_out = groups_out + groups_size;
-        std::uint64_t begin = 0;
-        for (const auto& [key, group] : groups) {
-            const task_object_index_group record{group.type.first, group.type.second,
-                group.view.first, group.view.second, begin, group.offsets.size()};
-            std::memcpy(groups_out, &record, sizeof record);
-            groups_out += sizeof record;
-            if (!group.offsets.empty()) std::memcpy(offsets_out + begin * sizeof(std::uint64_t), group.offsets.data(),
-                group.offsets.size() * sizeof(std::uint64_t));
-            begin += group.offsets.size();
-        }
-        const std::uint64_t index_start = index_offset;
-        std::memcpy(output.data() + object_table_offset - sizeof index_start, &index_start, sizeof index_start);
-        if (object_table_size) std::memcpy(output.data() + object_table_offset, objects.data(), object_table_size);
-        std::memcpy(output.data() + object_table_offset + object_table_size, &footer, sizeof footer);
+            state[i]=2;return true;
+        };
+        for(std::uint32_t i=0;i<shapes.size();++i)if(!fix_extent(fix_extent,i,0))return fail("shape_extent");
+        phase("serialize_catalog");
+        std::vector<std::uint32_t> order(roots.size());
+        for(std::size_t i=0;i<order.size();++i)order[i]=static_cast<std::uint32_t>(i);
+        std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return text(roots[a].name)<text(roots[b].name);});
+        phase("encode");
+        if(!cc::encode(names,shapes,edges,roots,order,output))return fail("encode");
+        phase("verify_image");
+        const cc::view check(output,runtime);if(!check.valid()){output.clear();return fail("verify_image");}
+        phase("done");
+        if(audit)std::fprintf(stderr,"TASK_CATALOG_COMPACT roots=%zu shapes=%zu edges=%zu names_bytes=%zu catalog_bytes=%zu\n",roots.size(),shapes.size(),edges.size(),names.size(),output.size());
         return true;
-    } catch (...) {
-        return false;
-    }
+    }catch(const std::exception& e){if(audit)std::fprintf(stderr,"TASK_CATALOG_FAILURE stage=%s reason=exception handle=%u type_raw=%u what=%s\n",stage,handle_value,type_raw,e.what());output.clear();return false;}
+    catch(...){if(audit)std::fprintf(stderr,"TASK_CATALOG_FAILURE stage=%s reason=unknown_exception\n",stage);output.clear();return false;}
 }
 }

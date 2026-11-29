@@ -54,6 +54,11 @@
 #include "project/project_build.hpp"
 #include "project/project_rebuild.hpp"
 #include "project/runtime/project_runtime.hpp"
+#include "project/runtime/runtime_query.hpp"
+#include "project/task/runtime/task_compact_catalog.hpp"
+#if defined(_WIN32)
+#include "project/task/runtime/task_catalog_cache.hpp"
+#endif
 #include "project/graph/graph.hpp"
 #include "project/semantic/identity.hpp"
 #include "project/string/string_table.hpp"
@@ -1637,7 +1642,94 @@ int main(
 #ifdef CW_GRAPH_MEMBER_INDEX_AUDIT
     cw::server::member_index_audit::print(std::cout);
 #endif
-    std::cout << '\n';
+    std::cout << '\n' << std::flush;
+
+    // Explicit catalog audit, after LOAD timing, peak capture and SHM hash output. No Task startup.
+    if (const auto* enabled = std::getenv("CW_TASK_VARIABLE_CATALOG_AUDIT");
+        enabled && std::string_view{enabled} == "1") {
+        if (mode != benchmark_mode::load && mode != benchmark_mode::load_profile &&
+            mode != benchmark_mode::audit) {
+            std::cerr << "Task catalog audit requires LOAD or AUDIT mode\n";
+            return 3;
+        }
+        std::vector<std::byte> catalog_owned;
+        std::span<const std::byte> catalog;
+#if defined(_WIN32)
+        cw::server::task_runtime::catalog_cache::image cached_catalog;
+#endif
+        const auto private_bytes_now = []() -> std::uint64_t {
+#if defined(_WIN32)
+            PROCESS_MEMORY_COUNTERS_EX counters{};
+            if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+                return counters.PrivateUsage;
+#endif
+            return 0;
+        };
+        const auto private_before_catalog = private_bytes_now();
+        const auto catalog_started = std::chrono::steady_clock::now();
+        bool ok = false;
+#if defined(_WIN32)
+        if (const auto* cache = std::getenv("CW_TASK_CATALOG_CACHE_AUDIT"); cache && std::string_view{cache} == "1") {
+            ok = cw::server::task_runtime::catalog_cache::prepare(artifacts, compiled,
+                project->runtime_bindings(), project->shm().bytes(), true, cached_catalog, true);
+            catalog = cached_catalog.bytes();
+        } else
+#endif
+        {
+            ok = cw::server::build_task_variable_catalog(compiled, project->runtime_bindings(),
+                project->shm().bytes(), catalog_owned, true);
+            catalog = catalog_owned;
+        }
+        const auto catalog_ms = std::chrono::duration<double, std::milli>{
+            std::chrono::steady_clock::now() - catalog_started}.count();
+        const auto private_after_catalog = private_bytes_now();
+        std::cout << "TASK_CATALOG_RESULT status=" << (ok ? "PASS" : "FAIL")
+                  << " bytes=" << catalog.size() << " ms=" << catalog_ms << '\n' << std::flush;
+        if (!ok) return 4;
+        // Validate the same portable reader used by SimTask, after producer timing.
+        namespace cc = cw::server::task_runtime::compact;
+        const cc::view compact_view(catalog, project->shm().bytes());
+        if (!compact_view.valid()) { std::cerr << "Invalid VAR3 image\n"; return 5; }
+        const auto check_started = std::chrono::steady_clock::now();
+        std::vector<cc::block> blocks;
+        std::vector<std::uint64_t> base_offsets;
+        if (!compact_view.blocks(blocks) || !compact_view.group("", "U_BLOCK", base_offsets) || blocks.size() != base_offsets.size()) {
+            std::cerr << "VAR3 block/group check failed\n"; return 5;
+        }
+        auto expected_offsets = base_offsets;
+        std::vector<std::uint64_t> orders;
+        orders.reserve(blocks.size());
+        for (const auto& block : blocks) orders.push_back(block.order);
+        std::sort(expected_offsets.begin(), expected_offsets.end());
+        std::sort(orders.begin(), orders.end());
+        if (expected_offsets != orders) { std::cerr << "VAR3 order-offset check failed\n"; return 5; }
+        cc::variable probe;
+        const auto* probe_name = std::getenv("CW_TASK_CATALOG_PROBE");
+        if (probe_name && *probe_name && !compact_view.getvar(probe_name, probe)) {
+            std::cerr << "VAR3 probe lookup failed: " << probe_name << '\n'; return 5;
+        }
+        const auto check_ms = std::chrono::duration<double, std::milli>{std::chrono::steady_clock::now() - check_started}.count();
+        std::uint64_t private_after_check = 0, peak_commit = 0;
+#if defined(_WIN32)
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) {
+            private_after_check = counters.PrivateUsage;
+            peak_commit = counters.PeakPagefileUsage;
+        }
+        const auto block_sha = runtime_object_lanes01::sha256(std::as_bytes(std::span<const cc::block>(blocks)));
+        const auto catalog_sha = runtime_object_lanes01::sha256(catalog);
+#else
+        const std::string block_sha = "unavailable", catalog_sha = "unavailable";
+#endif
+        std::cout << "TASK_CATALOG_COMPACT_CHECK roots=" << compact_view.root_count()
+                  << " shapes=" << compact_view.shape_count() << " names_bytes=" << compact_view.name_bytes()
+                  << " blocks=" << blocks.size() << " block_sha256=" << block_sha
+                  << " catalog_sha256=" << catalog_sha << " probe_offset=" << probe.offset
+                  << " probe_size=" << static_cast<unsigned>(probe.size)
+                  << " check_ms=" << check_ms << " private_before=" << private_before_catalog
+                  << " private_after_build=" << private_after_catalog << " private_after_check=" << private_after_check
+                  << " peak_commit=" << peak_commit << " peak_ws=" << peak_working_set_bytes() << '\n' << std::flush;
+    }
 
     return 0;
 }

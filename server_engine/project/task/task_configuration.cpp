@@ -184,7 +184,7 @@ public:
         if (!f.keys.insert(name).second)
             return fail("Duplicate JSON key: " + name);
         const bool known = f.type == kind::root ?
-            (name == "version" || name == "tasks" || name == "timing") :
+            (name == "version" || name == "tasks" || name == "timing" || name == "auto_load") :
             f.type == kind::timing ?
             (name == "mode" || name == "period_ms" || name == "diagnostics") :
             f.type == kind::diagnostics ?
@@ -218,6 +218,10 @@ public:
         f.awaiting = false;
         const auto& name = f.pending;
         if (f.type == kind::root) {
+            if (name == "auto_load") {
+                if (!value.get(output.auto_load)) return fail("auto_load must be a boolean");
+                return;
+            }
             if (name != "version") return fail("Expected timing object or tasks array");
             std::uint32_t version = 0;
             if (!value.get(version) || version != 1)

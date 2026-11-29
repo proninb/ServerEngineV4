@@ -903,6 +903,41 @@ bool manager::restart_one(const std::string& id, std::size_t& index, std::string
     return true;
 }
 
+// Caller holds the Server scheduler boundary. Unlike KILL, try TASKDONE.
+bool manager::stop_one(const std::string& id, std::string& error) {
+    error.clear();
+    if (cleanup_pending || !started || !kill_requested || no_barrier_mode) {
+        error = "Individual graceful unload requires a healthy LOCKSTEP Task Manager";
+        return false;
+    }
+    const auto it = std::find_if(configuration.tasks.begin(), configuration.tasks.end(),
+        [&](const auto& item) { return item.id == id; });
+    if (it == configuration.tasks.end()) { error = "Unknown Task: " + id; return false; }
+    const auto index = static_cast<std::size_t>(it - configuration.tasks.begin());
+    std::lock_guard<std::mutex> lock(supervisor_mutex);
+    auto& child = workers[index].child;
+    if (!child) return true;
+    const auto result = child->stop_checked(error);
+    if (result == stop_result::failed) { cleanup_pending = true; return false; }
+    if (result == stop_result::recovered)
+        std::fprintf(stderr, "Task '%s': STOP recovered (%s)\n", id.c_str(), error.c_str());
+    child.reset();
+    kill_requested[index].store(true, std::memory_order_release);
+    if (system_table) system_table->task_killed(index);
+    error.clear();
+    return true;
+}
+
+void manager::publish_ready_states() noexcept {
+    if (!system_table || !started || !kill_requested) return;
+    std::lock_guard<std::mutex> lock(supervisor_mutex);
+    for (std::size_t i = 0; i < workers.size(); ++i) {
+        if (workers[i].child && !kill_requested[i].load(std::memory_order_acquire))
+            system_table->task_restarted(i);
+        else system_table->task_killed(i);
+    }
+}
+
 bool manager::restart_stopped(std::string& error) {
     for (const auto index : configuration.execution_order) {
         const auto& task = configuration.tasks[index];

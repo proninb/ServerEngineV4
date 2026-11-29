@@ -108,6 +108,10 @@ public:
     void shutdown() noexcept;
 
 private:
+    [[nodiscard]] server_status load_tasks(operation_id operation, diagnostic_collection& diagnostics,
+        std::string_view selected = {});
+    [[nodiscard]] server_status unload_tasks(operation_id operation, diagnostic_collection& diagnostics,
+        std::string_view selected = {});
     [[nodiscard]] server_status run_project_tasks(
         operation_id operation, diagnostic_collection& diagnostics,
         bool start_all, std::string_view selected = {});
@@ -117,7 +121,8 @@ private:
     [[nodiscard]] server_status activate_project(
         std::unique_ptr<project> candidate,
         operation_id operation,
-        diagnostic_collection& diagnostics);
+        diagnostic_collection& diagnostics,
+        bool allow_cached_catalog = false);
 
     [[nodiscard]] server_response execute_message(
         const server_request_message& message);

@@ -58,6 +58,9 @@ public:
     // Caller holds Server scheduler_mutex. TASKINIT executes at this boundary.
     bool restart_one(const std::string& id, std::size_t& index, std::string& error);
     bool restart_stopped(std::string& error);
+    bool stop_one(const std::string& id, std::string& error);
+    void publish_ready_states() noexcept;
+    [[nodiscard]] bool cleanup_required() const noexcept { return cleanup_pending; }
     [[nodiscard]] std::size_t active_count() const noexcept;
     [[nodiscard]] bool take_manual_kill() noexcept {
         return manual_kill.exchange(false, std::memory_order_acq_rel);

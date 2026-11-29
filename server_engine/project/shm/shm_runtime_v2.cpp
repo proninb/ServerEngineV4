@@ -326,7 +326,6 @@ private:
             ? profile_clock::now()
             : profile_clock::time_point{};
 
-        std::size_t virtual_links = 0;
         const bool dense = project.live_link_count() == project.link_count();
         for (std::size_t index = 0; index < project.link_count(); ++index) {
             link_record link;
@@ -338,12 +337,6 @@ private:
                 if (!handle) continue;
                 if (handle.value() != index + 1 || !project.link(handle, link))
                     return shm_runtime_v2_result::invalid_input;
-            }
-
-            std::uint8_t bit = 0;
-            if (project.bit_endpoint(link.source.member, bit)) {
-                ++virtual_links;
-                continue;
             }
 
             auto& plan =
@@ -401,7 +394,7 @@ private:
                     output.live_link_count_value);
         }
 
-        if (output.live_link_count_value + virtual_links !=
+        if (output.live_link_count_value !=
             project.live_link_count()) {
 
             return shm_runtime_v2_result::
@@ -478,7 +471,6 @@ private:
 
             if (!valid_byte_patch_target(project, initialization.target, initialization.value))
                 return shm_runtime_v2_result::invalid_input;
-            plan.reserved[1] = plan.target.reserved[0];
             const auto encoded =
                 encode_initialization(
                     target_type,
@@ -902,8 +894,6 @@ private:
                     output.endpoint_dereferences.push_back(delta);
                 }
             }
-            if (program.reserved[0] && !resolved_type)
-                return shm_runtime_v2_result::invalid_input;
             if (resolved_type) *resolved_type = recipe.value_type;
             return shm_runtime_v2_result::success;
         }
@@ -1013,16 +1003,6 @@ private:
                             pending_static);
                     break;
 
-                case endpoint_path_step_kind::bit_index:
-                    if (!resolved_type || index + 1 != path.steps.count ||
-                        !valid_bit_index(project, current_type, step.value) ||
-                        pending_static > (std::numeric_limits<shm_offset>::max)() - step.value / 8)
-                        return shm_runtime_v2_result::invalid_input;
-                    pending_static += step.value / 8;
-                    program.reserved[0] = static_cast<std::uint8_t>(1 + step.value % 8);
-                    current_type = path.value_type;
-                    result = shm_runtime_v2_result::success;
-                    break;
                 case endpoint_path_step_kind::
                     dereference: {
                     type_ref referent;
@@ -1346,7 +1326,7 @@ private:
             } catch (...) { return shm_runtime_v2_result::failed; }
             std::memcpy(plan.value.data(), &store, sizeof store);
             plan.size = 0;
-            plan.reserved[0] = 255;
+            plan.byte_mask = 255;
             return shm_runtime_v2_result::success;
         }
 
@@ -1358,7 +1338,7 @@ private:
             const auto bits = construction.bits();
             std::memcpy(plan.value.data(), &bits, sizeof bits);
             plan.size = static_cast<std::uint8_t>(std::bit_width(construction.operand));
-            plan.reserved[0] = static_cast<std::uint8_t>(construction.operand);
+            plan.byte_mask = static_cast<std::uint8_t>(construction.operand);
             return shm_runtime_v2_result::success;
         }
 
@@ -1640,7 +1620,7 @@ constexpr std::array<std::byte, 8>
     };
 
 constexpr std::uint32_t
-    shm_runtime_v2_execution_version = 1;
+    shm_runtime_v2_execution_version = 2;
 
 struct shm_runtime_v2_execution_header final {
     std::array<std::byte, 8> magic{};
@@ -1915,11 +1895,10 @@ bool shm_runtime_v2::initialization_program_at(
     const auto& physical =
         persisted_initializations[index];
 
-    if ((physical.size == 0 ? physical.reserved[0] != 255 :
+    if ((physical.size == 0 ? physical.byte_mask != 255 :
         (physical.size > physical.value.size() ||
-         (physical.reserved[0] != 0 && (physical.size > 8 || (physical.reserved[0] >> physical.size) != 0)))) ||
-        (physical.reserved[1] && (physical.reserved[1] > 8 || physical.size != 1 || physical.reserved[0])) ||
-        physical.reserved[2] != 0) {
+         (physical.byte_mask != 0 && (physical.size > 8 || (physical.byte_mask >> physical.size) != 0)))) ||
+        physical.padding[0] != 0 || physical.padding[1] != 0) {
         return false;
     }
 
@@ -1927,8 +1906,7 @@ bool shm_runtime_v2::initialization_program_at(
         physical.value;
     value.size =
         physical.size;
-    value.reserved[0] = physical.reserved[0];
-    value.reserved[1] = physical.reserved[1];
+    value.byte_mask = physical.byte_mask;
     value.target.final_reference =
         false;
 
@@ -2329,7 +2307,7 @@ shm_runtime_v2_result encode_shm_runtime_v2_physical_columns(
             initializations[index];
 
         if (source.target.final_reference ||
-            (source.size == 0 ? source.reserved[0] != 255 : source.size > source.value.size()) ||
+            (source.size == 0 ? source.byte_mask != 255 : source.size > source.value.size()) ||
             !encode_endpoint(
                 source.target,
                 target.target,
@@ -2343,8 +2321,7 @@ shm_runtime_v2_result encode_shm_runtime_v2_physical_columns(
             source.value;
         target.size =
             source.size;
-        target.reserved[0] = source.reserved[0];
-        target.reserved[1] = source.reserved[1];
+        target.byte_mask = source.byte_mask;
     }
 
     if (program_cursor !=
@@ -3018,15 +2995,7 @@ public:
     }
 
     [[nodiscard]] shm_runtime_v2_result write_initialization(shm_offset target,
-        const std::array<std::byte, 16>& value, unsigned size, unsigned mask, unsigned bit) noexcept {
-        if (bit) {
-            if (bit > 8 || size != 1 || mask || target >= shm.size() || value[0] > std::byte{1})
-                return shm_runtime_v2_result::invalid_input;
-            auto& byte = shm[static_cast<std::size_t>(target)];
-            const auto bit_mask = static_cast<std::byte>(1u << (bit - 1));
-            byte = value[0] == std::byte{0} ? byte & ~bit_mask : byte | bit_mask;
-            return shm_runtime_v2_result::success;
-        }
+        const std::array<std::byte, 16>& value, unsigned size, unsigned mask) noexcept {
         if (size == 0 && mask == 255) {
             char_array_store store;
             std::memcpy(&store, value.data(), sizeof store);
@@ -3095,9 +3064,11 @@ public:
                     runtime.persisted_initializations[
                         index];
 
+                if (initialization.padding[0] || initialization.padding[1])
+                    return shm_runtime_v2_result::invalid_input;
                 if (initialization.target_program == 0) {
                     const auto written = write_initialization(initialization.target,
-                        initialization.value, initialization.size, initialization.reserved[0], initialization.reserved[1]);
+                        initialization.value, initialization.size, initialization.byte_mask);
                     if (written != shm_runtime_v2_result::success) return written;
 
                     if (initialization_telemetry !=
@@ -3137,7 +3108,7 @@ public:
                 }
 
                 const auto written = write_initialization(target,
-                    decoded.value, decoded.size, decoded.reserved[0], decoded.reserved[1]);
+                    decoded.value, decoded.size, decoded.byte_mask);
                 if (written != shm_runtime_v2_result::success) return written;
 
                 if (initialization_telemetry !=
@@ -3155,7 +3126,7 @@ public:
         for (const auto& initialization :
              runtime.initializations) {
 
-            if ((initialization.size == 0 ? initialization.reserved[0] != 255 :
+            if ((initialization.size == 0 ? initialization.byte_mask != 255 :
                 initialization.size > initialization.value.size()) ||
                 initialization.target.
                     final_reference) {
@@ -3191,7 +3162,7 @@ public:
             }
 
             const auto written = write_initialization(target,
-                initialization.value, initialization.size, initialization.reserved[0], initialization.reserved[1]);
+                initialization.value, initialization.size, initialization.byte_mask);
             if (written != shm_runtime_v2_result::success) return written;
 
             if (initialization_telemetry !=

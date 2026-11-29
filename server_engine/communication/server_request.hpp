@@ -40,6 +40,10 @@ enum class server_request_kind {
     kill_task,
     start_task,
     shutdown,
+    load_tasks,
+    load_task,
+    unload_tasks,
+    unload_task,
 };
 
 struct server_request {

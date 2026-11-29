@@ -316,6 +316,7 @@ def run_scenario(client: Client, proc: subprocess.Popen, win: Win32Mappings,
     check(initial["system"]["project_state"] == 1, "SHM did not report LOADED")
     check(client.get_state() == "LOADED", "TCP did not report LOADED")
     start_log = callback_log(logger)
+    client.command("LOAD_TASKS")
     client.command("RUN")
     if auto_stop:
         wait_until(lambda: client.get_state() == "STOP", args.timeout,
@@ -341,7 +342,8 @@ def run_scenario(client: Client, proc: subprocess.Popen, win: Win32Mappings,
                   f"Automatic STOP called TASKDONE for {task_id}")
             check(all(verify_exited(pid) for pid in spawned),
                   f"Task {task_id} still running after STOP")
-        # The same loaded project can RUN again: new processes, new TASKINIT.
+        # Explicitly reload the stopped Tasks before RUN.
+        client.command("LOAD_TASKS")
         client.command("RUN")
         wait_until(lambda: client.get_state() == "STOP", args.timeout,
                    "second auto STOP after RUN restart")

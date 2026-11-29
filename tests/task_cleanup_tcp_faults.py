@@ -45,7 +45,7 @@ def main():
   with PreloginServer(args.server,session(args.results,'server')) as server:
    assert assign(job,int(server.process._handle))
    server.request('LOGIN',name='TaskCleanupRegression');descriptor=server.socket.fileno();peer=server.socket.getpeername()
-   server.request('LOAD',path=str(project));server.request('RUN');server.request('FREEZE')
+   server.request('LOAD',path=str(project));server.request('LOAD_TASKS');server.request('RUN');server.request('FREEZE')
    assert state[0] and state[1]>0
    child=open_process(0x100000,False,state[0]);assert child
    expected=server.request('GET_VALUE',name='item0.base')[0]['payload']['bits']
@@ -78,7 +78,7 @@ def main():
     assert server.request('GET_STATE')[0]['payload']['state']=='UNLOADED'
     # Prove cleanup permits reusing the same server and TCP connection.
     state[3]=0
-    server.request('LOAD',path=str(project));server.request('RUN');server.request('FREEZE');server.request('UNLOAD')
+    server.request('LOAD',path=str(project));server.request('LOAD_TASKS');server.request('RUN');server.request('FREEZE');server.request('UNLOAD')
     assert server.socket.fileno()==descriptor and server.socket.getpeername()==peer
     result=dict(status='PASS',server_sha256=hashlib.sha256(args.server.read_bytes()).hexdigest(),failed_unloads=failures,child_alive_and_Project_queryable_after_both_failures=True,retry_cleanup_and_reload=True,same_TCP=True,scope='CDB forces FALSE from TerminateProcess only in owned server; LastError unspecified in this wire test (ERROR_ACCESS_DENIED covered by unit backend); no private TEB access or EXE-file modifications')
    finally:

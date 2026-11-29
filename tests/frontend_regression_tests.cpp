@@ -6164,15 +6164,12 @@ void test_header_static_constructor_binding(
 }
 
 
-void test_source_bit_initialization(test_state& tests) {
-    const temporary_source header{"bit_header",
-        "using U_BOOL = bool; using U_INT [[cw::bits(U_BOOL, 16)]] = int16_t; "
-        "using Narrow [[cw::bits(U_BOOL, 1 + 1)]] = int16_t; using Plain = int16_t;"};
+void test_native_member_selectors(test_state& tests) {
+    const temporary_source header{"native_header", "using U_BOOL = bool; using U_INT = int16_t;"};
     const std::pair<std::string_view, bool> cases[] = {
-        {"U_INT DataBuf[16]; DataBuf[1].0 = true; DataBuf[1].1 = false; DataBuf[1].15 = true;", true},
-        {"Narrow x; x.2 = true;", false},
-        {"Plain x; x.0 = true;", false},
-        {"U_INT x; x.16 = true;", false},
+        {"U_INT DataBuf[16]; DataBuf[1] = 7;", true},
+        {"U_INT x; x.0 = true;", false},
+        {"U_INT x[2]; x[1].15 = true;", false},
     };
     for (const auto& [code, valid] : cases) {
         const temporary_source source{"bit_source", std::string{code}};
@@ -6191,21 +6188,12 @@ void test_source_bit_initialization(test_state& tests) {
         parser_failure failure;
         const auto status = parse_semantic_project(files, lexical, roots.size(), configuration,
             strings, identities, G, sources, &failure, nullptr, nullptr, true);
-        if (!tests.expect(succeeded(status) == valid, "Source V2 resolves bit ranges per using alias")) {
+        if (!tests.expect(succeeded(status) == valid, "Source V2 accepts native array elements and rejects numeric members")) {
             std::cerr << failure.detail << '\n';
             continue;
         }
         if (!valid) continue;
-        const auto bool_alias = identities.find(identities.root(), strings.find("U_BOOL"), identity_kind::type);
-        tests.expect(G.initialization_count() == 3, "Source preserves three distinct bit endpoints");
-        for (const auto& entry : G.initialization_entries()) {
-            const auto path = G.endpoint_path_steps(entry.target.member.path());
-            endpoint_path_record path_record;
-            tests.expect(G.endpoint_path(entry.target.member.path(), path_record) &&
-                path.size() == 2 && path.back().kind == endpoint_path_step_kind::bit_index &&
-                path_record.value_type == G.named(bool_alias),
-                "Bit endpoint is typed as the nominated bool alias");
-        }
+        tests.expect(G.initialization_count() == 1, "One native scalar initialization");
     }
 }
 
@@ -9082,7 +9070,7 @@ int main(int argc, char** argv) {
         test_class_abi_semantics(
             tests);
 
-        test_source_bit_initialization(tests);
+        test_native_member_selectors(tests);
         test_source_string_assignment(tests);
         test_packed_source_char_overwrites(tests);
         test_source_string_scratch_lifetime(tests);

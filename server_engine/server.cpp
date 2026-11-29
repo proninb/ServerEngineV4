@@ -19,6 +19,7 @@
 #include "fixed_shared_memory.hpp"
 #include "project/task/runtime/task_process.hpp"
 #include "project/task/runtime/task_variables.hpp"
+#include "project/task/runtime/task_catalog_cache.hpp"
 #if defined(CW_UNLOAD_HEAP_OPTIMIZATION)
 #include "unload_heap_optimization.hpp"
 #endif
@@ -1071,6 +1072,16 @@ server_response server::execute(
         result.status = step_project(result.operation, result.diagnostics);
         break;
 
+    case server_request_kind::load_tasks:
+    case server_request_kind::load_task:
+        result.status = load_tasks(result.operation, result.diagnostics,
+            request.kind == server_request_kind::load_task ? std::string_view(request.name) : std::string_view{});
+        break;
+    case server_request_kind::unload_tasks:
+    case server_request_kind::unload_task:
+        result.status = unload_tasks(result.operation, result.diagnostics,
+            request.kind == server_request_kind::unload_task ? std::string_view(request.name) : std::string_view{});
+        break;
     case server_request_kind::run_tasks:
         result.status = run_project_tasks(result.operation, result.diagnostics, true);
         break;
@@ -1492,7 +1503,7 @@ server_status server::load(
         return status;
     }
 
-    return activate_project(std::move(candidate), operation, diagnostics);
+    return activate_project(std::move(candidate), operation, diagnostics, true);
 }
 
 server_status server::publish(
@@ -1618,7 +1629,8 @@ server_status server::rebuild(
 server_status server::activate_project(
     std::unique_ptr<project> candidate,
     operation_id operation,
-    diagnostic_collection& diagnostics) {
+    diagnostic_collection& diagnostics,
+    bool allow_cached_catalog) {
 
     const auto configured = load_resident_project_configuration(*candidate, operation, diagnostics);
     if (!succeeded(configured)) return configured;
@@ -1632,15 +1644,23 @@ server_status server::activate_project(
                 .detail("Task SHM name/address unavailable").build());
             return server_status::project_runtime_failed;
         }
-        std::vector<std::byte> catalog;
-        if (!build_task_variable_catalog(candidate->compiled(), candidate->runtime_bindings(), shm.bytes(), catalog)) {
+        project_artifact_layout layout;
+        // DEMO LOAD remains read-only with respect to derived disk caches.
+        if (context.mode == server_mode::full &&
+            make_project_artifact_layout(candidate->path(), context.configuration.settings.files, layout)
+                != project_artifact_layout_result::success) layout = {};
+        task_runtime::catalog_cache::image prepared;
+        if (!task_runtime::catalog_cache::prepare(layout, candidate->compiled(),
+                candidate->runtime_bindings(), shm.bytes(), allow_cached_catalog, prepared)) {
             diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
                 .detail("Could not prepare the Task variable catalog").build());
             return server_status::project_runtime_failed;
         }
+        const auto catalog = prepared.bytes();
         std::wstring catalog_name(name.begin(), name.end());
         catalog_name.append(task_runtime::variable_catalog_suffix.begin(), task_runtime::variable_catalog_suffix.end());
         const std::uint64_t catalog_size = catalog.size();
+        const auto catalog_map_started = std::chrono::steady_clock::now();
         const auto handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
             static_cast<DWORD>(catalog_size >> 32), static_cast<DWORD>(catalog_size), catalog_name.c_str());
         const bool exists = GetLastError() == ERROR_ALREADY_EXISTS;
@@ -1653,6 +1673,10 @@ server_status server::activate_project(
         }
         std::memcpy(view, catalog.data(), catalog.size());
         UnmapViewOfFile(view);
+        if (std::getenv("CW_TASK_CATALOG_CACHE_AUDIT"))
+            std::fprintf(stderr,"TASK_CATALOG_MAP bytes=%llu ms=%.3f\n",
+                static_cast<unsigned long long>(catalog_size),
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-catalog_map_started).count());
     }
     std::string table_error;
     if (!task_system_table.create(candidate->tasks(), table_error)) {
@@ -1666,6 +1690,12 @@ server_status server::activate_project(
     context.project = std::move(candidate);
     context.project->configure_link_queries(context.configuration.settings.link_query_index);
     set_project_state(project_state::loaded);
+    task_system_table.on_stop(static_cast<std::uint32_t>(project_state::loaded));
+    // The Project is committed before optional process startup. On a failed
+    // TASKINIT it remains resident for safe cleanup/retry; never unmap under a child.
+    if (context.project->tasks().auto_load && !context.project->tasks().tasks.empty() &&
+        context.policy.allows(context.mode, server_request_kind::load_tasks))
+        return load_tasks(operation, diagnostics);
     return server_status::success;
 }
 
@@ -2481,6 +2511,97 @@ server_status server::run_project(
     return run_project_tasks(operation, diagnostics, false);
 }
 
+// Task processes are separate from the resident Project and its VAR2 catalog.
+// These helpers take scheduler_mutex at the control boundary.
+server_status server::load_tasks(operation_id operation, diagnostic_collection& diagnostics,
+    std::string_view selected) {
+    std::unique_lock<std::mutex> lock(scheduler_mutex);
+    const auto fail = [&](std::string detail, server_status status = server_status::runtime_state_invalid) {
+        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation).detail(std::move(detail)).build());
+        return status;
+    };
+    if (!context.project) return server_status::project_not_loaded;
+    // FREEZE may still dispatch run_in_freeze tasks. Do not initialize new
+    // processes in a state in which TASKMAIN can run before the next RUN.
+    if (project_state_value != project_state::loaded && project_state_value != project_state::stopped)
+        return fail("LOAD_TASKS/LOAD_TASK requires LOADED or STOP; use UNLOAD_TASKS after FREEZE");
+    if (task_runtime_failed) return fail("Task cleanup pending; UNLOAD required", server_status::project_runtime_failed);
+    const auto& config = context.project->tasks();
+    if (config.tasks.empty() || !task_variable_catalog) return fail("No Task catalog/configuration available");
+    std::string error;
+    bool ok = false;
+    if (task_manager.active()) {
+        std::size_t index = 0;
+        ok = selected.empty() ? task_manager.restart_stopped(error)
+            : task_manager.restart_one(std::string(selected), index, error);
+    } else {
+        const auto& shm = context.project->shm();
+        const auto name = shm.name();
+        task_runtime::shm_attachment attachment{};
+        if (!shm.valid() || name.empty() || name.size() > sizeof attachment.name)
+            return fail("Task SHM name/address unavailable", server_status::project_runtime_failed);
+        attachment.size = static_cast<std::uint64_t>(shm.size());
+        attachment.address = static_cast<std::uint64_t>(shm.address());
+        std::memcpy(attachment.name, name.data(), name.size());
+        ok = task_manager.start(config, context.project->path().parent_path(), 5000, attachment, error, selected);
+    }
+    if (!ok) {
+        if (task_manager.cleanup_required()) task_runtime_failed = true;
+        return fail("Task loading failed: " + error, server_status::project_runtime_failed);
+    }
+    // No scheduler start, no model clock advance, no TASKMAIN here.
+    scheduler_dedicated_active = false;
+    scheduler_realtime_active = false;
+    set_project_state(project_state::loaded);
+    task_system_table.on_stop(static_cast<std::uint32_t>(project_state::loaded));
+    task_manager.publish_ready_states();
+    scheduler_cv.notify_all();
+    return server_status::success;
+}
+
+server_status server::unload_tasks(operation_id operation, diagnostic_collection& diagnostics,
+    std::string_view selected) {
+    std::unique_lock<std::mutex> lock(scheduler_mutex);
+    if (!context.project) return server_status::project_not_loaded;
+    if (project_state_value == project_state::run) {
+        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+            .detail("FREEZE before graceful Task unload; KILL_TASK(S) remains preemptive").build());
+        return server_status::runtime_state_invalid;
+    }
+    if (task_runtime_failed && !selected.empty()) return server_status::project_runtime_failed;
+    std::string error;
+    bool ok = true;
+    if (selected.empty()) {
+        scheduler_dedicated_active = false;
+        scheduler_realtime_active = false;
+        if (task_manager.active()) ok = task_manager.stop(error);
+    } else {
+        ok = task_manager.stop_one(std::string(selected), error);
+    }
+    if (!ok) {
+        if (selected.empty() || task_manager.cleanup_required()) {
+            task_runtime_failed = true;
+            scheduler_dedicated_active = false;
+            scheduler_realtime_active = false;
+        }
+        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+            .detail("Task unload failed; Project SHM retained: " + error).build());
+        return server_status::project_runtime_failed;
+    }
+    if (selected.empty() || task_manager.active_count() == 0) {
+        // Leave the catalog and Project mapping owned by the resident Project.
+        scheduler_dedicated_active = false;
+        scheduler_realtime_active = false;
+        task_runtime_failed = false;
+        runtime_tick = 0;
+        model_cycle = 0;
+        task_system_table.on_stop(static_cast<std::uint32_t>(project_state::loaded));
+        set_project_state(project_state::loaded);
+    }
+    scheduler_cv.notify_all();
+    return server_status::success;
+}
+
 server_status server::run_project_tasks(
     operation_id operation, diagnostic_collection& diagnostics,
     bool start_all, std::string_view selected) {
@@ -2523,6 +2644,13 @@ server_status server::run_project_tasks(
             .detail("No Tasks configured").build());
         return server_status::runtime_state_invalid;
     }
+    const bool has_enabled_tasks = std::any_of(config.tasks.begin(), config.tasks.end(),
+        [](const auto& task) { return task.enabled; });
+    if (!task_control && has_enabled_tasks && task_manager.active_count() == 0) {
+        diagnostics.emit(diagnostic(diagnostics::runtime_state_invalid, operation)
+            .detail("RUN requires initialized Tasks; use LOAD_TASKS or LOAD_TASK first").build());
+        return server_status::runtime_state_invalid;
+    }
     const bool keep_manager = task_control && task_manager.active();
     if (keep_manager) {
         std::string error;
@@ -2542,7 +2670,7 @@ server_status server::run_project_tasks(
         runtime_tick = 0;
         model_cycle = 0;
         const auto& shm = context.project->shm();
-        if (!config.tasks.empty()) {
+        if (task_control && !config.tasks.empty() && !task_manager.active()) {
             const auto name = shm.name();
             task_runtime::shm_attachment attachment{};
             attachment.size = static_cast<std::uint64_t>(shm.size());
@@ -2569,6 +2697,7 @@ server_status server::run_project_tasks(
     // Task workloads always use the dedicated scheduler so KILL_TASK can
     // preempt a hung TASKMAIN. Empty Task configs retain previous behavior.
     const char* requested_thread = std::getenv("TASK_SCHEDULER_THREAD");
+    task_manager.publish_ready_states();
     scheduler_dedicated_active = !context.project->tasks().tasks.empty() ||
         scheduler_realtime_active ||
         (requested_thread && std::strcmp(requested_thread, "1") == 0);
@@ -2676,7 +2805,7 @@ server_status server::kill_tasks(operation_id operation, diagnostic_collection& 
         (void)task_manager.request_kill(task.id, index, ignored);
     }
     std::unique_lock<std::mutex> lock(scheduler_mutex);
-    if (project_state_value == project_state::loaded || project_state_value == project_state::stopped)
+    if ((project_state_value == project_state::loaded || project_state_value == project_state::stopped) && !task_manager.active())
         return server_status::success;
     scheduler_dedicated_active = false;
     scheduler_realtime_active = false;

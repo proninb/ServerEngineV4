@@ -1083,8 +1083,6 @@ encode_build_compiled_project_image(
             compiled_project_section::
                 member_name_index);
 
-    bool has_enums = false;
-    bool has_nominal_scalars = false;
     std::uint32_t dense_type_cursor = 0;
     std::uint32_t dense_base_cursor = 0;
     std::uint32_t dense_member_cursor = 0;
@@ -1143,8 +1141,6 @@ encode_build_compiled_project_image(
                 invalid_state;
         }
 
-        has_enums |= value.kind == graph_type_kind::enumeration;
-        has_nominal_scalars |= value.kind == graph_type_kind::nominal_scalar;
         auto* type_record =
             type_values +
             static_cast<std::size_t>(
@@ -1153,7 +1149,7 @@ encode_build_compiled_project_image(
 
         build_write_u32(
             type_record,
-            value.bits().bit_count ? value.members.begin : dense_member_cursor);
+            dense_member_cursor);
 
         build_write_u32(
             type_record + 4,
@@ -1850,7 +1846,6 @@ encode_build_compiled_project_image(
                      step.kind !=
                          endpoint_path_step_kind::
                              array_index &&
-                     step.kind != endpoint_path_step_kind::bit_index &&
                      step.kind != endpoint_path_step_kind::base &&
                      step.kind != endpoint_path_step_kind::dereference)) {
 
@@ -2869,16 +2864,7 @@ encode_build_compiled_project_image(
         build_image_magic.data(),
         build_image_magic.size());
 
-    bool has_byte_patches = false;
-    const auto* initialization_bytes = section_data(compiled_project_section::object_initializations);
-    for (std::size_t i = 0; i < G.initialization_count(); ++i) {
-        if (build_read_u32(initialization_bytes + i * 24 + 20) ==
-            static_cast<std::uint32_t>(construction_kind::byte_patch) ||
-            build_read_u32(initialization_bytes + i * 24 + 20) == static_cast<std::uint32_t>(construction_kind::byte_array)) { has_byte_patches = true; break; }
-    }
-    build_write_u32(
-        base + 8,
-        has_nominal_scalars || has_byte_patches ? compiled_project_format_version : has_enums ? 26u : 25u);
+    build_write_u32(base + 8, compiled_project_format_version);
 
     build_write_u32(
         base + 12,

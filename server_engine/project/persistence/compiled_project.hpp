@@ -26,7 +26,7 @@ class graph_delta;
 class graph_dense_projection;
 class source_map_overlay_view;
 
-inline constexpr std::uint32_t compiled_project_format_version = 31;
+inline constexpr std::uint32_t compiled_project_format_version = 32;
 
 inline constexpr std::size_t
 compiled_project_header_size = 256;
@@ -530,6 +530,20 @@ public:
                     endpoint_paths).count);
     }
 
+    // Content inputs for the native VAR3 producer. No large Link scan.
+    // Keep this list in sync with build_task_variable_catalog and its helpers.
+    template<class Visit> void visit_task_catalog_inputs(Visit&& visit) const {
+        visit(bytes.first(compiled_project_prefix_size));
+        using S = compiled_project_section;
+        constexpr S inputs[]{S::string_core,S::string_index,S::string_bytes,
+            S::identity_core,S::identity_index,S::types,S::type_identities,
+            S::members,S::member_construction,S::derived_types,S::objects,
+            S::object_identities,S::object_construction,S::graph_identity_index,
+            S::derived_index,S::endpoint_paths,S::endpoint_path_steps,
+            S::bases,S::member_name_index};
+        for (auto input : inputs) visit(section_bytes(input));
+    }
+
     [[nodiscard]] std::size_t endpoint_path_step_count() const noexcept {
         return static_cast<std::size_t>(
             section(
@@ -604,7 +618,6 @@ public:
     [[nodiscard]] std::size_t source_contribution_count() const noexcept;
     [[nodiscard]] bool source_contribution(std::uint32_t index,
                                            source_contribution_record &output) const noexcept;
-    [[nodiscard]] bool bit_endpoint(endpoint_ref endpoint, std::uint8_t& index) const noexcept;
     [[nodiscard]] bool source_root(file_id root, source_map_range &output) const noexcept;
     [[nodiscard]] bool source_file(file_id file,
                                    std::string_view &path,
