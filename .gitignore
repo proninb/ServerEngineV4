@@ -10,3 +10,5 @@ Release/
 /benchmark/
 __pycache__/
 *.py[cod]
+
+*.bak
