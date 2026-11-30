@@ -5,7 +5,7 @@ project(ServerEngineV4
     LANGUAGES CXX
 )
 option(SERVER_ENGINE_UNLOAD_HEAP_OPTIMIZATION
-    "Inactive candidate: optimize process LFH caches after high-commit UNLOAD" OFF)
+    "Optimize process LFH caches after high-commit UNLOAD" ON)
 if(SERVER_ENGINE_UNLOAD_HEAP_OPTIMIZATION)
     add_compile_definitions(CW_UNLOAD_HEAP_OPTIMIZATION=1)
 endif()

@@ -277,6 +277,7 @@ private:
     };
     std::array<root_cache_entry, 16> root_cache{};
     std::array<recipe_cache_entry, 1024> recipe_cache{};
+    std::span<recipe_cache_entry> link_recipes;
 
     void reset_execution() noexcept {
         root_cache.fill({});
@@ -309,6 +310,14 @@ private:
     [[nodiscard]] shm_runtime_v2_result
     build_links_phase() {
 
+        std::vector<recipe_cache_entry> recipes;
+        try { recipes.resize(262144); }
+        catch (...) { return shm_runtime_v2_result::failed; }
+        struct reset_link_recipes final {
+            std::span<recipe_cache_entry>& view;
+            ~reset_link_recipes() { view = {}; }
+        } reset{link_recipes};
+        link_recipes = recipes;
         output.links.resize(
             project.link_count());
 
@@ -878,7 +887,10 @@ private:
         const auto object_offset = root.offset;
         const auto key = (std::uint64_t{object_value.type.value()} * 0x9e3779b185ebca87ull) ^
             (std::uint64_t{endpoint.member.value()} * 0xc2b2ae3d27d4eb4full) ^ std::uint64_t{pointer_target};
-        auto& recipe = recipe_cache[(key ^ (key >> 32)) & (recipe_cache.size() - 1)];
+        const auto hash = key ^ (key >> 32);
+        auto& recipe = !link_recipes.empty()
+            ? link_recipes[hash & (link_recipes.size() - 1)]
+            : recipe_cache[hash & (recipe_cache.size() - 1)];
         if (recipe.root_type == object_value.type && recipe.member == endpoint.member &&
             recipe.pointer_target == pointer_target) {
             program = recipe.program;

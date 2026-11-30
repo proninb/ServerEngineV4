@@ -3849,6 +3849,59 @@ server_status graph::upsert_initialization(
 }
 
 
+// Only the monotonic deferred-header producer may use these APIs. Its local
+// target index proves uniqueness, and no consumer may read the global index
+// until finish succeeds. An unsuccessful batch rolls back only its appended tail.
+server_status graph::append_unindexed_default_link(
+    object_endpoint source, object_endpoint target, link_handle& output) noexcept {
+    output = {};
+    type_ref source_type, target_type;
+    if (!link_target_key(target) || !endpoint_type(source, source_type) ||
+        !endpoint_type(target, target_type) ||
+        !reference_binding_compatible(target_type, source_type))
+        return server_status::project_configuration_invalid;
+    if (links.size() >= static_cast<std::size_t>(link_handle::maximum_slot))
+        return server_status::io_error;
+    try { links.push_back({source, target}); }
+    catch (...) { return server_status::io_error; }
+    output = link_handle{static_cast<std::uint32_t>(links.size())};
+    return server_status::success;
+}
+server_status graph::finish_default_link_batch(std::size_t before) noexcept {
+    if (before > links.size() || link_target_index_count != before)
+        return server_status::project_configuration_invalid;
+    const auto count = links.size()-before;
+    if (!count) return server_status::success;
+    const auto prepared = ensure_link_target_index_capacity(count);
+    if (!succeeded(prepared)) return prepared;
+    // No allocation or failure after capacity preparation. All targets were
+    // validated and claimed exactly once by the producer's object-local index.
+    for (std::size_t i=before;i<links.size();++i)
+        insert_link_target_index(link_target_index, link_target_key(links[i].target),
+            link_handle{static_cast<std::uint32_t>(i+1)});
+    link_target_index_count += count;
+    return server_status::success;
+}
+void graph::abort_default_link_batch(std::size_t before) noexcept {
+    if (link_target_index_count == before && before <= links.size()) links.resize(before);
+}
+
+// Deferred Header producer: target claimed exactly once by CSR;
+// a prior successful checked append proved this immutable binding recipe.
+// No index consumers are permitted until finish_default_link_batch succeeds.
+server_status graph::append_validated_unindexed_default_link(
+    object_endpoint source, object_endpoint target, link_handle& output) noexcept {
+    output = {};
+    if (!source.object || !source.member || !link_target_key(target))
+        return server_status::project_configuration_invalid;
+    if (links.size() >= static_cast<std::size_t>(link_handle::maximum_slot))
+        return server_status::io_error;
+    try { links.push_back({source, target}); }
+    catch (...) { return server_status::io_error; }
+    output = link_handle{static_cast<std::uint32_t>(links.size())};
+    return server_status::success;
+}
+
 server_status graph::add_link(
     object_endpoint source,
     object_endpoint target,

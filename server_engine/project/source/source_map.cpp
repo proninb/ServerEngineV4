@@ -537,6 +537,7 @@ server_status source_map::reset(
         active_root_begin = 0;
         active_dependency_begin = 0;
         active_initialization_begin = 0;
+        bulk_next_link = 0;
         finalized_value = false;
 
         return server_status::success;
@@ -669,9 +670,41 @@ void source_map::grow_contribution_index() {
     }
 }
 
+// Staging-only map. All handles must be newly created, consecutive, and
+// emitted exactly once, across roots. Normal deduplication is not applicable.
+server_status source_map::begin_new_link_staging(std::size_t before) noexcept {
+    if (bulk_next_link || active_root || finalized_value ||
+        !root_ranges.empty() || !file_ranges.empty() || !contributions.empty() ||
+        !dependencies.empty() || !initialization_targets.empty() || !root_seen.empty() ||
+        before > source_data_ref::slot_mask)
+        return server_status::project_configuration_invalid;
+    bulk_next_link = static_cast<std::uint32_t>(before) + 1;
+    return server_status::success;
+}
+
+server_status source_map::append_new_link(file_id file, link_handle link) noexcept {
+    const auto data = source_data_ref::link(link);
+    if (!bulk_next_link || !active_root || finalized_value || !file || !data ||
+        link.value() != bulk_next_link)
+        return server_status::project_configuration_invalid;
+    if (contributions.size() >= max_index)
+        return server_status::io_error;
+    try {
+        if (file.value() > file_ranges.size()) file_ranges.resize(file.value());
+        auto& range = file_ranges[file.value()-1];
+        if (range.count == max_index) return server_status::io_error;
+        contributions.push_back({file, data});
+        ++range.count;
+        ++bulk_next_link;
+        return server_status::success;
+    }
+    catch (...) { return server_status::io_error; }
+}
+
 server_status source_map::add(
     file_id file,
     source_data_ref data) noexcept {
+    if (bulk_next_link) return server_status::project_configuration_invalid;
     CW_SOURCE_PROFILE(provenance);
 
     if (!active_root ||
@@ -811,6 +844,7 @@ server_status source_map::add_dependency(
 
 server_status source_map::add_dependency(
     source_dependency_ref dependency) noexcept {
+    if (bulk_next_link) return server_status::project_configuration_invalid;
     CW_SOURCE_PROFILE(provenance);
 
     if (!active_root ||
@@ -859,6 +893,7 @@ server_status source_map::add_dependency(
 
 server_status source_map::add_initialization(
     object_endpoint target) noexcept {
+    if (bulk_next_link) return server_status::project_configuration_invalid;
     CW_SOURCE_PROFILE(provenance);
 
     if (!active_root ||
@@ -958,6 +993,7 @@ server_status source_map::end_root() noexcept {
 }
 
 server_status source_map::merge_deferred_links(const source_map& staged) noexcept {
+    if (bulk_next_link) return server_status::project_configuration_invalid;
     if (this == &staged || active_root || finalized_value ||
         staged.active_root || staged.finalized_value ||
         !staged.dependencies.empty() || !staged.initialization_targets.empty() ||
@@ -1036,6 +1072,7 @@ server_status source_map::finalize(
     std::size_t file_count,
     const identity_space& identities,
     const graph& G) noexcept {
+    if (bulk_next_link) return server_status::project_configuration_invalid;
 
     if (active_root ||
         finalized_value ||

@@ -490,6 +490,15 @@ public:
         std::uint32_t flags = 0,
         construction_value construction = {}) noexcept;
 
+    // Deferred-header-only producer contract: unique targets, no index consumers until finish.
+    [[nodiscard]] server_status append_unindexed_default_link(
+        object_endpoint source, object_endpoint target, link_handle& output) noexcept;
+    [[nodiscard]] server_status finish_default_link_batch(std::size_t before) noexcept;
+    void abort_default_link_batch(std::size_t before) noexcept;
+
+    // Caller proved the immutable endpoint recipe in a successful checked append.
+    [[nodiscard]] server_status append_validated_unindexed_default_link(
+        object_endpoint source, object_endpoint target, link_handle& output) noexcept;
     [[nodiscard]] server_status add_link(
         object_endpoint source,
         object_endpoint target,
