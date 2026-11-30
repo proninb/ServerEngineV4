@@ -682,6 +682,49 @@ server_status source_map::begin_new_link_staging(std::size_t before) noexcept {
     return server_status::success;
 }
 
+bool source_map::reserve_publish_contributions(std::size_t extra) noexcept {
+    if (!bulk_next_link || active_root || finalized_value || extra > max_index - contributions.size()) return false;
+    try { contributions.reserve(contributions.size() + extra); return true; }
+    catch (...) { return false; }
+}
+
+server_status source_map::append_new_link_range(
+    std::span<const file_id> files, std::size_t before) noexcept {
+    if (!bulk_next_link || !active_root || finalized_value || files.empty() ||
+        before >= source_data_ref::slot_mask || before + 1 != bulk_next_link)
+        return server_status::project_configuration_invalid;
+    if (files.size() > source_data_ref::slot_mask - before ||
+        files.size() > max_index - contributions.size())
+        return server_status::io_error;
+    std::uint32_t max_file = 0;
+    for (const auto file : files) {
+        if (!file) return server_status::project_configuration_invalid;
+        if (file.value() > max_file) max_file = file.value();
+    }
+    try {
+        if (max_file > file_ranges.size()) file_ranges.resize(max_file);
+        const auto start = contributions.size();
+        // The final size was bounded above. If any per-file count overflows,
+        // fail the entire deferred producer: its private staging map is dropped
+        // and the Graph batch guard restores the original link prefix.
+        contributions.resize(start + files.size());
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            const auto file = files[i];
+            auto& range = file_ranges[file.value()-1];
+            if (range.count == max_index) return server_status::io_error;
+            // WHERE is already bounded and contiguous. Encode provenance through
+            // its public raw factory; only Graph may construct link_handle.
+            const auto slot = static_cast<std::uint32_t>(before+i+1);
+            contributions[start+i] = {file, source_data_ref::from_raw(
+                (static_cast<std::uint32_t>(source_data_kind::link) <<
+                    source_data_ref::kind_shift) | slot)};
+            ++range.count;
+        }
+        bulk_next_link += static_cast<std::uint32_t>(files.size());
+        return server_status::success;
+    } catch (...) { return server_status::io_error; }
+}
+
 server_status source_map::append_new_link(file_id file, link_handle link) noexcept {
     const auto data = source_data_ref::link(link);
     if (!bulk_next_link || !active_root || finalized_value || !file || !data ||

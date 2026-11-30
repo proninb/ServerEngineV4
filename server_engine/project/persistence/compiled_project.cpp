@@ -6613,8 +6613,8 @@ encode_compiled_project_image(const string_table &strings,
                 value.data(),
                 value.size());
 
-            const auto hash =
-                string_hash(value);
+            const auto cached_hash = strings.persisted_encoding_hash(slot_value);
+            const auto hash = cached_hash != 0 ? cached_hash : string_hash(value);
 
             auto position =
                 static_cast<std::uint64_t>(

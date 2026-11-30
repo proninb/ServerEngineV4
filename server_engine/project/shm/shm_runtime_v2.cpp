@@ -28,12 +28,14 @@ public:
         const shm_layout& layout,
         shm_runtime_v2& output,
         shm_runtime_v2_physical_plan_telemetry*
-            telemetry = nullptr) noexcept
+            telemetry = nullptr,
+        bool stage_publish_links = false) noexcept
         : project(project),
           abi(abi),
           layout(layout),
           output(output),
-          telemetry(telemetry) {
+          telemetry(telemetry),
+          stage_publish_links(stage_publish_links) {
     }
 
     [[nodiscard]] shm_runtime_v2_result build() {
@@ -201,6 +203,11 @@ public:
         output.links =
             std::move(
                 links.links);
+        output.staged_physical_links = links.staged_physical_links;
+        output.staged_links = std::move(links.staged_links);
+        output.staged_packed_links = links.staged_packed_links;
+        output.packed_links = std::move(links.packed_links);
+        output.staged_programs = std::move(links.staged_programs);
 
         output.initializations =
             std::move(
@@ -279,10 +286,63 @@ private:
     std::array<recipe_cache_entry, 1024> recipe_cache{};
     std::span<recipe_cache_entry> link_recipes;
 
+    [[nodiscard]] bool stage_endpoint(
+        const shm_runtime_v2::endpoint_program& input,
+        shm_offset& direct, std::uint32_t& slot) {
+        direct = 0;
+        slot = 0;
+        if (input.dereference_count == 0) {
+            if (input.root >= layout.size() || input.tail > layout.size() - input.root)
+                return false;
+            const auto position = input.root + input.tail;
+            if (position >= layout.size()) return false;
+            direct = position;
+            return true;
+        }
+        if (input.dereference_begin > output.endpoint_dereferences.size() ||
+            input.dereference_count > output.endpoint_dereferences.size() - input.dereference_begin ||
+            output.staged_programs.size() >= UINT32_MAX)
+            return false;
+        output.staged_programs.push_back({input.root, input.tail,
+            input.dereference_begin, input.dereference_count});
+        slot = static_cast<std::uint32_t>(output.staged_programs.size());
+        return true;
+    }
+
+    [[nodiscard]] bool stage_link(const shm_runtime_v2::link_plan& input,
+                                  shm_runtime_v2_physical_link& target) {
+        if (!input.target.final_reference) return false;
+        target = {};
+        if (!stage_endpoint(input.source, target.source, target.source_program) ||
+            !stage_endpoint(input.target, target.target, target.target_program)) return false;
+        target.flags = shm_runtime_v2_physical_link_live;
+        if (input.source.final_reference) target.flags |= shm_runtime_v2_physical_link_source_reference;
+        return true;
+    }
+
+    [[nodiscard]] static bool can_pack_stage(shm_offset size, std::size_t slots) noexcept {
+        return size < shm_runtime_v2_compact_limit &&
+            slots <= (shm_runtime_v2_compact_limit - 1u) / 2u;
+    }
+
+    [[nodiscard]] bool store_staged_link(const shm_runtime_v2::link_plan& input,
+                                         std::size_t index) {
+        if (!output.staged_packed_links)
+            return stage_link(input, output.staged_links[index]);
+        shm_runtime_v2_physical_link physical{};
+        return stage_link(input, physical) &&
+            pack_shm_runtime_v2_link(physical, output.packed_links[index]);
+    }
+
     void reset_execution() noexcept {
         root_cache.fill({});
         recipe_cache.fill({});
         output.links.clear();
+        output.staged_physical_links = false;
+        output.staged_links.clear();
+        output.staged_packed_links = false;
+        output.packed_links.clear();
+        output.staged_programs.clear();
         output.initializations.clear();
         output.initialization_bytes.clear();
         output.endpoint_dereferences.clear();
@@ -318,8 +378,13 @@ private:
             ~reset_link_recipes() { view = {}; }
         } reset{link_recipes};
         link_recipes = recipes;
-        output.links.resize(
-            project.link_count());
+        const bool staged = stage_publish_links;
+        output.staged_physical_links = staged;
+        output.staged_packed_links = stage_publish_links &&
+            can_pack_stage(layout.size(), project.link_count());
+        if (output.staged_packed_links) output.packed_links.resize(project.link_count());
+        else if (staged) output.staged_links.resize(project.link_count());
+        else output.links.resize(project.link_count());
 
         using profile_clock =
             std::chrono::steady_clock;
@@ -335,6 +400,7 @@ private:
             ? profile_clock::now()
             : profile_clock::time_point{};
 
+        shm_runtime_v2::link_plan scratch{};
         const bool dense = project.live_link_count() == project.link_count();
         for (std::size_t index = 0; index < project.link_count(); ++index) {
             link_record link;
@@ -348,8 +414,7 @@ private:
                     return shm_runtime_v2_result::invalid_input;
             }
 
-            auto& plan =
-                output.links[index];
+            auto& plan = staged ? scratch : output.links[index];
 
             const auto source =
                 compile_endpoint(
@@ -386,6 +451,8 @@ private:
                 shm_runtime_v2::
                     link_state::prepared;
 
+            if (staged && !store_staged_link(plan, index))
+                return shm_runtime_v2_result::invalid_input;
             ++output.live_link_count_value;
         }
 
@@ -1555,6 +1622,7 @@ private:
     shm_runtime_v2& output;
     shm_runtime_v2_physical_plan_telemetry*
         telemetry = nullptr;
+    bool stage_publish_links = false;
 };
 
 
@@ -1570,6 +1638,7 @@ struct runtime_plan_parallel_job final {
 
     shm_runtime_v2_physical_plan_telemetry*
         telemetry = nullptr;
+    bool stage_publish_links = false;
 
     std::array<
         shm_runtime_v2_result,
@@ -1599,6 +1668,7 @@ struct runtime_plan_parallel_job final {
                     job.layout,
                     job.links,
                     job.telemetry,
+                    job.stage_publish_links,
                 };
 
                 job.results[0] =
@@ -1989,7 +2059,9 @@ bool shm_runtime_v2::endpoint_dereference_at(
 bool shm_runtime_v2::physical_counts(shm_runtime_v2_physical_counts& output) const noexcept {
     output = {};
     if (persisted_physical_value) return false;
-    output.link_slots = links.size();
+    output.link_slots = staged_physical_links
+        ? (staged_packed_links ? packed_links.size() : staged_links.size()) : links.size();
+    if (staged_physical_links) output.endpoint_programs = staged_programs.size();
     output.initializations = initializations.size();
     output.dereferences = endpoint_dereferences.size();
     output.initialization_bytes = initialization_bytes.size();
@@ -2010,7 +2082,8 @@ shm_runtime_v2_result prepare_shm_runtime_v2_physical_plan(
     const shm_layout& layout,
     shm_runtime_v2& runtime,
     shm_runtime_v2_physical_plan_telemetry*
-        telemetry) noexcept {
+        telemetry,
+    bool stage_publish_links) noexcept {
 
     runtime = shm_runtime_v2{};
 
@@ -2027,6 +2100,7 @@ shm_runtime_v2_result prepare_shm_runtime_v2_physical_plan(
                 {},
                 {},
                 telemetry,
+                stage_publish_links,
             };
 
             execution_lanes lanes;
@@ -2088,6 +2162,7 @@ shm_runtime_v2_result prepare_shm_runtime_v2_physical_plan(
             layout,
             runtime,
             telemetry,
+            stage_publish_links,
         };
 
         const auto built =
@@ -2144,8 +2219,11 @@ shm_runtime_v2_result encode_shm_runtime_v2_physical_columns(
     std::span<shm_runtime_v2_execution_header>
         header;
     const auto links = section(compiled_project_section::link_runtime);
-    const bool compact_links = links.size() == runtime.links.size() * sizeof(shm_runtime_v2_compact_link);
-    if (!compact_links && links.size() != runtime.links.size() * sizeof(shm_runtime_v2_physical_link))
+    const auto link_count = runtime.staged_physical_links
+        ? (runtime.staged_packed_links ? runtime.packed_links.size() : runtime.staged_links.size())
+        : runtime.links.size();
+    const bool compact_links = links.size() == link_count * sizeof(shm_runtime_v2_compact_link);
+    if (!compact_links && links.size() != link_count * sizeof(shm_runtime_v2_physical_link))
         return shm_runtime_v2_result::invalid_input;
     const auto write_link = [&](std::size_t index, const shm_runtime_v2_physical_link& link) {
         if (compact_links) {
@@ -2209,6 +2287,31 @@ shm_runtime_v2_result encode_shm_runtime_v2_physical_columns(
         dereferences.begin());
 
     std::size_t program_cursor = 0;
+    if (runtime.staged_physical_links) {
+        if (!runtime.links.empty() || runtime.staged_programs.size() > programs.size())
+            return shm_runtime_v2_result::invalid_input;
+        std::copy(runtime.staged_programs.begin(), runtime.staged_programs.end(), programs.begin());
+        program_cursor = runtime.staged_programs.size();
+        if (runtime.staged_packed_links) {
+            if (!runtime.staged_links.empty()) return shm_runtime_v2_result::invalid_input;
+            if (compact_links) {
+                // Already validated by the existing packer, in original WHERE order.
+                if (!links.empty()) std::memcpy(links.data(), runtime.packed_links.data(), links.size());
+            } else {
+                // Initialization programs can make the final total too large for
+                // compact encoding. Preserve the original wire-format selection.
+                for (std::size_t index = 0; index < runtime.packed_links.size(); ++index) {
+                    if (!write_link(index, unpack_shm_runtime_v2_link(runtime.packed_links[index])))
+                        return shm_runtime_v2_result::invalid_input;
+                }
+            }
+        } else {
+            if (!runtime.packed_links.empty()) return shm_runtime_v2_result::invalid_input;
+            for (std::size_t index = 0; index < runtime.staged_links.size(); ++index) {
+                if (!write_link(index, runtime.staged_links[index])) return shm_runtime_v2_result::invalid_input;
+            }
+        }
+    }
 
     const auto encode_endpoint =
         [&](const shm_runtime_v2::endpoint_program& input,
@@ -3218,6 +3321,7 @@ private:
     [[nodiscard]] shm_runtime_v2_result
     validate() noexcept {
 
+        if (runtime.staged_physical_links) return shm_runtime_v2_result::invalid_input;
         if (!runtime.prepared() ||
             layout.target() !=
                 abi.target ||

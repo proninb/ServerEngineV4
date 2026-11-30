@@ -494,6 +494,13 @@ public:
     [[nodiscard]] server_status append_unindexed_default_link(
         object_endpoint source, object_endpoint target, link_handle& output) noexcept;
     [[nodiscard]] server_status finish_default_link_batch(std::size_t before) noexcept;
+    // Full PUBLISH only: default-link CSR is the last target-index consumer.
+    void configure_publish_default_links() noexcept;
+    bool publish_batch_reserve_enabled() const noexcept { return publish_index_elide; }
+    bool publish_direct_materialization_enabled() const noexcept { return publish_index_elide; }
+    [[nodiscard]] server_status append_validated_default_range(
+        std::span<const link_record> records, std::size_t& before) noexcept;
+    bool reserve_publish_default_links(std::size_t extra) noexcept;
     void abort_default_link_batch(std::size_t before) noexcept;
 
     // Caller proved the immutable endpoint recipe in a successful checked append.
@@ -970,6 +977,9 @@ private:
     // Transient canonical lookup over the dense link array; not semantic payload.
     std::vector<link_target_index_slot> link_target_index;
     std::size_t link_target_index_count = 0;
+    bool publish_index_elide = false;
+    bool publish_index_sealed = false;
+    void require_publish_link_index_open() const noexcept;
 
     std::vector<derived_type_record> derived_types;
     std::vector<derived_index_slot> derived_index;

@@ -227,6 +227,9 @@ public:
         return
             area.resident_bytes() +
             links.size() * sizeof(link_plan) +
+            staged_links.size() * sizeof(shm_runtime_v2_physical_link) +
+            packed_links.size() * sizeof(shm_runtime_v2_compact_link) +
+            staged_programs.size() * sizeof(shm_runtime_v2_physical_endpoint_program) +
             initializations.size() *
                 sizeof(initialization_plan) +
             endpoint_dereferences.size() *
@@ -286,6 +289,12 @@ private:
     // Stable Graph link WHERE -> physical plan. Dead Graph slots remain empty,
     // so ~link_handle remains a direct one-based index into this vector.
     std::vector<link_plan> links;
+    // Owned encode-only columns. Never passed to the mutable executor.
+    bool staged_physical_links = false;
+    std::vector<shm_runtime_v2_physical_link> staged_links;
+    bool staged_packed_links = false;
+    std::vector<shm_runtime_v2_compact_link> packed_links;
+    std::vector<shm_runtime_v2_physical_endpoint_program> staged_programs;
 
     // Source statements produce a dense final initialization list.
     std::vector<initialization_plan> initializations;
@@ -502,7 +511,8 @@ struct shm_runtime_v2_physical_plan_telemetry final {
     const server_abi_configuration& abi,
     const shm_layout& layout,
     shm_runtime_v2& output,
-    shm_runtime_v2_physical_plan_telemetry* telemetry = nullptr) noexcept;
+    shm_runtime_v2_physical_plan_telemetry* telemetry = nullptr,
+    bool stage_publish_links = false) noexcept;
 
 [[nodiscard]] shm_runtime_v2_result encode_shm_runtime_v2_physical_columns(
     const shm_runtime_v2& runtime,

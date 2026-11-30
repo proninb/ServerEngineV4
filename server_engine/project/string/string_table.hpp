@@ -55,6 +55,14 @@ public:
     [[nodiscard]] std::string_view spelling(
         std::uint32_t slot) const noexcept;
 
+    // Trusted construction-time hash; zero requests recomputation for baseline strings.
+    [[nodiscard]] std::uint32_t persisted_encoding_hash(
+        std::uint32_t slot) const noexcept {
+        if (slot == 0 || slot <= baseline_string_count) return 0;
+        const auto local = static_cast<std::size_t>(slot) - baseline_string_count - 1;
+        return local < records.size() ? records[local].hash : 0;
+    }
+
     [[nodiscard]] bool contains(
         string_id id) const noexcept;
 

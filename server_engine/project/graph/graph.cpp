@@ -21,6 +21,8 @@
 #include "../../../experiments/header-graph-index-01/audit.hpp"
 #endif
 
+#include <cstdlib>
+#include <cstdio>
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -3265,8 +3267,29 @@ void graph::insert_link_target_index(
 
 #endif
 
+bool graph::reserve_publish_default_links(std::size_t extra) noexcept {
+    if (!publish_batch_reserve_enabled() || extra > link_handle::maximum_slot - links.size()) return false;
+    try { links.reserve(links.size() + extra); return true; }
+    catch (...) { return false; }
+}
+
+void graph::configure_publish_default_links() noexcept {
+    if (!links.empty() || link_target_index_count != 0 || publish_index_sealed)
+        std::abort();
+    publish_index_elide = true;
+}
+
+void graph::require_publish_link_index_open() const noexcept {
+    if (publish_index_sealed) {
+        std::fputs("PUBLISH_LINK_INDEX_VIOLATION: target-index access or link mutation after sealing\n", stderr);
+        std::fflush(stderr);
+        std::abort();
+    }
+}
+
 link_handle graph::find_link_target(
     object_endpoint target) const noexcept {
+    require_publish_link_index_open();
     CW_SOURCE_PROFILE(links);
 
     const auto key = link_target_key(target);
@@ -3854,6 +3877,7 @@ server_status graph::upsert_initialization(
 // until finish succeeds. An unsuccessful batch rolls back only its appended tail.
 server_status graph::append_unindexed_default_link(
     object_endpoint source, object_endpoint target, link_handle& output) noexcept {
+    require_publish_link_index_open();
     output = {};
     type_ref source_type, target_type;
     if (!link_target_key(target) || !endpoint_type(source, source_type) ||
@@ -3862,16 +3886,28 @@ server_status graph::append_unindexed_default_link(
         return server_status::project_configuration_invalid;
     if (links.size() >= static_cast<std::size_t>(link_handle::maximum_slot))
         return server_status::io_error;
-    try { links.push_back({source, target}); }
+    try {
+        links.push_back({source, target});
+    }
     catch (...) { return server_status::io_error; }
     output = link_handle{static_cast<std::uint32_t>(links.size())};
     return server_status::success;
 }
 server_status graph::finish_default_link_batch(std::size_t before) noexcept {
+    require_publish_link_index_open();
     if (before > links.size() || link_target_index_count != before)
         return server_status::project_configuration_invalid;
     const auto count = links.size()-before;
     if (!count) return server_status::success;
+    if (publish_index_elide) {
+        // CSR has already established uniqueness and type validation. The
+        // dense records and their WHEREs are complete. Only the transient
+        // lookup is no longer needed; persisted encoding builds its own index.
+        publish_index_sealed = true;
+        std::vector<link_target_index_slot>{}.swap(link_target_index);
+        link_target_index_count = 0;
+        return server_status::success;
+    }
     const auto prepared = ensure_link_target_index_capacity(count);
     if (!succeeded(prepared)) return prepared;
     // No allocation or failure after capacity preparation. All targets were
@@ -3883,20 +3919,43 @@ server_status graph::finish_default_link_batch(std::size_t before) noexcept {
     return server_status::success;
 }
 void graph::abort_default_link_batch(std::size_t before) noexcept {
+    require_publish_link_index_open();
     if (link_target_index_count == before && before <= links.size()) links.resize(before);
 }
 
 // Deferred Header producer: target claimed exactly once by CSR;
 // a prior successful checked append proved this immutable binding recipe.
 // No index consumers are permitted until finish_default_link_batch succeeds.
+server_status graph::append_validated_default_range(
+    std::span<const link_record> records, std::size_t& before) noexcept {
+    require_publish_link_index_open();
+    before = links.size();
+    if (!publish_direct_materialization_enabled() || records.empty())
+        return server_status::project_configuration_invalid;
+    if (records.size() > static_cast<std::size_t>(link_handle::maximum_slot) - before)
+        return server_status::io_error;
+    // Same basic guard as the scalar validated append. CSR and the checked
+    // validation memo establish the stronger semantic preconditions.
+    for (const auto& record : records)
+        if (!record.source.object || !record.source.member || !link_target_key(record.target))
+            return server_status::project_configuration_invalid;
+    try {
+        links.insert(links.end(), records.begin(), records.end());
+        return server_status::success;
+    } catch (...) { return server_status::io_error; }
+}
+
 server_status graph::append_validated_unindexed_default_link(
     object_endpoint source, object_endpoint target, link_handle& output) noexcept {
+    require_publish_link_index_open();
     output = {};
     if (!source.object || !source.member || !link_target_key(target))
         return server_status::project_configuration_invalid;
     if (links.size() >= static_cast<std::size_t>(link_handle::maximum_slot))
         return server_status::io_error;
-    try { links.push_back({source, target}); }
+    try {
+        links.push_back({source, target});
+    }
     catch (...) { return server_status::io_error; }
     output = link_handle{static_cast<std::uint32_t>(links.size())};
     return server_status::success;

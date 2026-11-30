@@ -440,7 +440,10 @@ public:
     // roots. The staging map must contain only new link contributions.
     // Dependency and initialization ranges are not modified.
     [[nodiscard]] server_status begin_new_link_staging(std::size_t before) noexcept;
+    bool reserve_publish_contributions(std::size_t extra) noexcept;
     [[nodiscard]] server_status append_new_link(file_id file, link_handle link) noexcept;
+    [[nodiscard]] server_status append_new_link_range(
+        std::span<const file_id> files, std::size_t before) noexcept;
     [[nodiscard]] server_status merge_deferred_links(const source_map& staged) noexcept;
 
     [[nodiscard]] server_status finalize(

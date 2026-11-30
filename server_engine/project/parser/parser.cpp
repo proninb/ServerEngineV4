@@ -5865,6 +5865,61 @@ server_status apply_header_relative_bindings(
         // target-index consumer is allowed until the batch is indexed.
         const auto default_before = G.link_count();
         const bool bulk_active = !roots.empty();
+        // Estimate visits from the same structural type domain, without
+        // interning paths, changing traversal order, or touching the plan cache.
+        // A failed estimate is just a hint miss: normal vector growth remains.
+        constexpr std::size_t reserve_limit = 32u * 1024u * 1024u;
+        constexpr std::size_t unavailable = reserve_limit + 1;
+        std::size_t estimate = 0;
+        bool estimate_ok = false;
+        if (G.publish_batch_reserve_enabled() && !roots.empty()) {
+            try {
+                std::unordered_map<std::uint32_t, std::size_t> visit_counts;
+                const auto count_type = [&](auto&& self, type_ref type, unsigned depth) -> std::size_t {
+                    if (depth >= 128) return unavailable;
+                    if (auto hit = visit_counts.find(type.value()); hit != visit_counts.end())
+                        return hit->second;
+                    // In-progress entries break cycles conservatively.
+                    visit_counts.emplace(type.value(), unavailable);
+                    std::size_t count = by_type.count(type.value());
+                    const auto add = [&](std::size_t n, std::uint64_t times = 1) {
+                        if (count > reserve_limit || n > reserve_limit ||
+                            (n && times > (reserve_limit - count) / n)) {
+                            count = unavailable;
+                        } else count += n * static_cast<std::size_t>(times);
+                    };
+                    derived_type_record derived;
+                    type_handle record;
+                    if (G.derived(type, derived)) {
+                        if (derived.kind == derived_type_kind::bounded_array && derived.payload)
+                            add(self(self, derived.child, depth+1), derived.payload);
+                        else if (derived.kind == derived_type_kind::const_qualified ||
+                                 derived.kind == derived_type_kind::volatile_qualified)
+                            add(self(self, derived.child, depth+1));
+                    } else if (G.named(type, record)) {
+                        for (const auto& base : G.bases(record))
+                            add(self(self, G.named(G.find_type(base.type)), depth+1));
+                        for (const auto& field : G.members(record))
+                            add(self(self, field.type, depth+1));
+                    }
+                    visit_counts[type.value()] = count;
+                    return count;
+                };
+                if (roots.front().begin <= G.object_count() && default_before <= reserve_limit) {
+                    estimate_ok = true;
+                    for (std::size_t i = roots.front().begin; i < G.object_count(); ++i) {
+                        const auto* object = G.find(G.object_at(i));
+                        if (!object) continue;
+                        const auto n = count_type(count_type, object->type, 0);
+                        if (n > reserve_limit - default_before - estimate) {
+                            estimate_ok = false; break;
+                        }
+                        estimate += n;
+                    }
+                }
+            } catch (...) { estimate_ok = false; }
+        }
+
         override_csr::target_index csr;
         struct batch_guard {
             graph& G; std::size_t before; bool pending = true;
@@ -5917,6 +5972,23 @@ server_status apply_header_relative_bindings(
             }
             return resolve_relative(object, object_type, prefix, binding.referent, referent);
         };
+        const bool direct = bulk_active && G.publish_direct_materialization_enabled();
+        constexpr std::size_t direct_limit = 256;
+        std::array<link_record, direct_limit> direct_links{};
+        std::array<file_id, direct_limit> direct_files{};
+        std::size_t pending_count = 0;
+        const auto flush_direct = [&]() -> server_status {
+            if (!pending_count) return server_status::success;
+            std::size_t before = 0;
+            auto status = G.append_validated_default_range(
+                std::span<const link_record>{direct_links.data(), pending_count}, before);
+            if (!succeeded(status)) return status;
+            status = destination->append_new_link_range(
+                std::span<const file_id>{direct_files.data(), pending_count}, before);
+            if (!succeeded(status)) return status;
+            pending_count = 0;
+            return server_status::success;
+        };
         const auto emit_csr = [&](type_ref object_type, const resolved_binding& binding,
                                    object_endpoint target, object_endpoint& referent, auto&& resolve_source) -> server_status {
             const auto decision = csr.claim(target.member.value(), G.member_count(), G.endpoint_path_count());
@@ -5930,8 +6002,19 @@ server_status apply_header_relative_bindings(
             const validated_binding::key key{
                 object_type.value(), target.member.value(), referent.member.value()};
             if (binding.validation.matches(key)) {
+                if (direct) {
+                    direct_links[pending_count] = {referent, target};
+                    direct_files[pending_count] = binding.source->file;
+                    ++pending_count;
+                    CW_SOURCE_BIND_COUNT(links_created);
+                    return pending_count == direct_limit ? flush_direct() : server_status::success;
+                }
                 status = G.append_validated_unindexed_default_link(referent, target, link);
             } else {
+                // Full validation is an ordering barrier. A memo must never
+                // become valid before its original checked append succeeds.
+                status = flush_direct();
+                if (!succeeded(status)) return status;
                 status = G.append_unindexed_default_link(referent, target, link);
                 if (succeeded(status)) binding.validation.remember(key);
             }
@@ -6048,6 +6131,11 @@ server_status apply_header_relative_bindings(
         const auto staged = deferred.begin_new_link_staging(default_before);
         if (!succeeded(staged)) return staged;
         destination = &deferred;
+        if (estimate_ok && estimate) {
+            // Reservations are hints; allocation failure falls back to ordinary growth.
+            (void)G.reserve_publish_default_links(estimate);
+            (void)deferred.reserve_publish_contributions(estimate);
+        }
         std::size_t previous_end = roots.front().begin;
         for (const auto& root : roots) {
             if (root.begin != previous_end || root.end < root.begin || root.end > G.object_count())
@@ -6055,6 +6143,8 @@ server_status apply_header_relative_bindings(
             auto status = deferred.begin_root(root.root);
             if (!succeeded(status)) return status;
             status = apply_range(root.begin, root.end);
+            if (!succeeded(status)) return status;
+            status = flush_direct();
             if (!succeeded(status)) return status;
             status = deferred.end_root();
             if (!succeeded(status)) return status;

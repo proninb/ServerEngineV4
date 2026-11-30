@@ -236,6 +236,7 @@ struct physical_plan_job final {
     std::size_t active_lanes = 1;
     shm_type_batch_result type_result = shm_type_batch_result::invalid_input;
     shm_runtime_v2_result runtime_result = shm_runtime_v2_result::invalid_input;
+    bool stage_publish_links = false;
     writable_file_mapping* flush_mapping = nullptr;
     writable_file_mapping_result flush_result = writable_file_mapping_result::failed;
 
@@ -258,7 +259,8 @@ struct physical_plan_job final {
                     job.runtime,
                     job.telemetry != nullptr
                         ? &job.runtime_plan_telemetry
-                        : nullptr);
+                        : nullptr,
+                    job.stage_publish_links);
             }
             else {
                 // Encoding is complete. The other lanes only read this image;
@@ -442,6 +444,8 @@ persist_compiled(
     shm_runtime_v2 runtime_plan;
     physical_plan_job plan_job{compiled, context.settings.abi, runtime_layout,
         runtime_type, runtime_plan, telemetry};
+    // Encode-only staging is restricted to non-durable PUBLISH.
+    plan_job.stage_publish_links = !durable;
     execution_lanes plan_workers;
     const auto lane_capacity = execution_lane_capacity();
     // Avoid an extra worker for small images or machines with fewer than
@@ -1161,6 +1165,8 @@ server_status construct_full_project(
 
     context.sources.set_build_acceleration_capture(
         mode == full_construction_mode::rebuild);
+    if (mode == full_construction_mode::publish)
+        context.G.configure_publish_default_links();
 
     parser_failure semantic_failure;
     std::vector<parser_warning>
