@@ -1,3 +1,4 @@
+#include "project/publish_production_options.hpp"
 /*
  * Server request dispatch and lifecycle implementation.
  *
@@ -346,7 +347,7 @@ namespace {
 class scheduler_timer_resolution final {
 public:
     scheduler_timer_resolution() noexcept {
-        const char* enabled = std::getenv("TASK_SCHEDULER_V2");
+        const char* enabled = ::cw::server::production_publish::option("TASK_SCHEDULER_V2");
         if (!enabled || enabled[0] != '1' || enabled[1] != '\0') return;
         module = LoadLibraryW(L"winmm.dll");
         if (!module) return;
@@ -403,12 +404,12 @@ private:
 
 int server::run() {
     // TASK_SCHEDULER_DEADLINE_01: optional per-cycle diagnostics, no scheduling changes.
-    const char* deadline_enabled = std::getenv("TASK_SCHEDULER_DEADLINE");
+    const char* deadline_enabled = ::cw::server::production_publish::option("TASK_SCHEDULER_DEADLINE");
     const bool deadline_diagnostics = deadline_enabled &&
         deadline_enabled[0] == '1' && deadline_enabled[1] == '\0';
     std::FILE* deadline_file = nullptr;
     if (deadline_diagnostics) {
-        const char* output = std::getenv("TASK_SCHEDULER_DEADLINE_CSV");
+        const char* output = ::cw::server::production_publish::option("TASK_SCHEDULER_DEADLINE_CSV");
         if (!output || !output[0]) output = "task-scheduler-deadline.csv";
         if (fopen_s(&deadline_file, output, "a+") != 0 || !deadline_file) {
             std::fprintf(stderr, "Deadline diagnostics: cannot open %s\n", output);
@@ -430,7 +431,7 @@ int server::run() {
     const scheduler_timer_resolution precision_timer;
     const scheduler_hr_timer hr_timer;
     const auto env_equal = [](const char* name, const char* value) {
-        const char* found = std::getenv(name);
+        const char* found = ::cw::server::production_publish::option(name);
         return found && std::strcmp(found, value) == 0;
     };
     const bool hr_enabled = env_equal("TASK_SCHEDULER_TIMER", "HRTIMER") ||
@@ -441,7 +442,7 @@ int server::run() {
     const HANDLE queue_event = hr_enabled ? context.requests.native_wake_event() : nullptr;
     // TASK_SHM_SCHEDULER_08: opt-in benchmark period; production default remains 2 ms.
     int scheduler_period_ms = 2;
-    if (const char* value = std::getenv("TASK_SCHEDULER_PERIOD_MS")) {
+    if (const char* value = ::cw::server::production_publish::option("TASK_SCHEDULER_PERIOD_MS")) {
         if (std::strcmp(value, "1") == 0) scheduler_period_ms = 1;
         else if (std::strcmp(value, "2") == 0) scheduler_period_ms = 2;
         else if (std::strcmp(value, "5") == 0) scheduler_period_ms = 5;
@@ -521,7 +522,7 @@ int server::run() {
                     const auto cycle = frozen ? runtime_tick : model_cycle;
                     const auto task_dispatch = std::chrono::steady_clock::now();
                     std::string task_error;
-                    const char* mode = std::getenv("TASK_SCHEDULER_EXECUTION");
+                    const char* mode = ::cw::server::production_publish::option("TASK_SCHEDULER_EXECUTION");
                     const bool overlap_mode = false; // system table requires strict LOCKSTEP
                     const bool task_tick_ok = !task_manager.active() ||
                         (overlap_mode ? task_manager.tick_overlap(cycle, frozen, task_error) :
@@ -1673,7 +1674,7 @@ server_status server::activate_project(
         }
         std::memcpy(view, catalog.data(), catalog.size());
         UnmapViewOfFile(view);
-        if (std::getenv("CW_TASK_CATALOG_CACHE_AUDIT"))
+        if (::cw::server::production_publish::option("CW_TASK_CATALOG_CACHE_AUDIT"))
             std::fprintf(stderr,"TASK_CATALOG_MAP bytes=%llu ms=%.3f\n",
                 static_cast<unsigned long long>(catalog_size),
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-catalog_map_started).count());
@@ -2696,7 +2697,7 @@ server_status server::run_project_tasks(
         task_system_table.on_run(project_state_value != project_state::freeze);
     // Task workloads always use the dedicated scheduler so KILL_TASK can
     // preempt a hung TASKMAIN. Empty Task configs retain previous behavior.
-    const char* requested_thread = std::getenv("TASK_SCHEDULER_THREAD");
+    const char* requested_thread = ::cw::server::production_publish::option("TASK_SCHEDULER_THREAD");
     task_manager.publish_ready_states();
     scheduler_dedicated_active = !context.project->tasks().tasks.empty() ||
         scheduler_realtime_active ||
@@ -2740,8 +2741,8 @@ server_status server::freeze_project(
 
     // The scheduler mutex prevents new ticks while outstanding NO_BARRIER
     // requests finish. Do not acknowledge FREEZE while SHM writers remain.
-    if (std::getenv("TASK_PERF52_NO_BARRIER") &&
-        std::strcmp(std::getenv("TASK_PERF52_NO_BARRIER"), "1") == 0) {
+    if (::cw::server::production_publish::option("TASK_PERF52_NO_BARRIER") &&
+        std::strcmp(::cw::server::production_publish::option("TASK_PERF52_NO_BARRIER"), "1") == 0) {
         std::string task_error;
         if (!task_manager.quiesce(task_error)) {
             task_runtime_failed = true;
@@ -2956,7 +2957,7 @@ server_status server::unload(
     context.project.reset();
     set_project_state(project_state::unloaded);
     scheduler_cv.notify_all();
-    if (const char* path = std::getenv("TASK_UNLOAD_OWNERSHIP_11_LOG")) {
+    if (const char* path = ::cw::server::production_publish::option("TASK_UNLOAD_OWNERSHIP_11_LOG")) {
         const auto fixed = fixed_shared_memory_snapshot();
         const auto ipc = task_runtime::task_ipc_snapshot();
         FILE* file = nullptr;
@@ -2969,7 +2970,7 @@ server_status server::unload(
             std::fclose(file);
         }
     }
-    if (std::getenv("TASK_UNLOAD_OWNERSHIP_10")) {
+    if (::cw::server::production_publish::option("TASK_UNLOAD_OWNERSHIP_10")) {
         const auto ownership = fixed_shared_memory_snapshot();
         DWORD handles = 0;
         const BOOL handle_ok = GetProcessHandleCount(GetCurrentProcess(), &handles);

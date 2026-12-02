@@ -21,6 +21,7 @@ public:
     struct range final {
         std::size_t begin = 0, count = 0;
         bool ready = false;
+        bool replay_checked = false, replay_unique = false, replay_ready = false;
     };
 private:
     static_assert(EntryLimit <= UINT32_MAX && StepLimit <= UINT32_MAX);

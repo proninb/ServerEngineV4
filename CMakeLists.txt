@@ -13,7 +13,7 @@ option(SERVER_ENGINE_PUBLISH_NO_SHA256_AB "Benchmark reference/candidate PUBLISH
 if(SERVER_ENGINE_PUBLISH_NO_SHA256_AB)
     add_compile_definitions(CW_PUBLISH_NO_SHA256_AB=1)
 endif()
-option(SERVER_ENGINE_PUBLISH_SOURCE_PROFILE "Compile sampled Source clocks into PUBLISH benchmark" ON)
+option(SERVER_ENGINE_PUBLISH_SOURCE_PROFILE "Compile sampled Source clocks into PUBLISH benchmark" OFF)
 option(SERVER_ENGINE_PUBLISH_SOURCE_INDEX_AUDIT "Compile diagnostic Source index counters/clocks into benchmark" OFF)
 option(SERVER_ENGINE_SOURCE_TOKEN_BINDING_AB "Enable runtime token-binding A/B in benchmark/frontend tests" OFF)
 option(SERVER_ENGINE_SOURCE_TOKEN_BINDING_V2 "Pass the current Source dispatch type to named_type without a second lookup" OFF)
@@ -157,6 +157,9 @@ if(SERVER_ENGINE_ENABLE_IPO)
     endif()
 endif()
 
+# PRODUCTION-PUBLISH-INTEGRATION-02: selected B-string profile.
+# Batch constructor code is compiled into server, benchmark and regression targets.
+add_compile_definitions(CW_HEADER_CTOR_STRING_BATCH=1)
 add_executable(ServerEngineV4
     server_engine/main.cpp
     server_engine/server.cpp
@@ -326,7 +329,7 @@ endif()
 option(
     SERVER_ENGINE_BUILD_BENCHMARKS
     "Build ServerEngineV4 benchmark executables"
-    OFF
+    ON
 )
 
 if(SERVER_ENGINE_BUILD_BENCHMARKS)
@@ -1826,3 +1829,41 @@ if(WIN32 AND BUILD_TESTING)
     target_link_libraries(task_typed_lifecycle_fixture PRIVATE SimTask)
 endif()
 
+
+option(CW_HEADER_PREPARATION_DIAGNOSTIC "Full PUBLISH Header diagnostic only" OFF)
+if(CW_HEADER_PREPARATION_DIAGNOSTIC)
+    target_compile_definitions(ServerEngineV4PublishBenchmark PRIVATE CW_HEADER_V2_SEMANTIC_PROFILE CW_HEADER_PREPARATION_PROFILE)
+endif()
+
+option(CW_HEADER_CTOR_CENSUS "Constructor census in PUBLISH benchmark" OFF)
+option(CW_HEADER_CTOR_PREFIX_CACHE "Constructor local prefix cache in PUBLISH benchmark" OFF)
+if(CW_HEADER_CTOR_CENSUS)
+    if(NOT CW_HEADER_PREPARATION_DIAGNOSTIC)
+        message(FATAL_ERROR "Constructor census requires previous Header diagnostic")
+    endif()
+    target_compile_definitions(ServerEngineV4PublishBenchmark PRIVATE CW_HEADER_CTOR_CENSUS=1)
+endif()
+if(CW_HEADER_CTOR_PREFIX_CACHE)
+    target_compile_definitions(ServerEngineV4PublishBenchmark PRIVATE CW_HEADER_CTOR_PREFIX_CACHE=1)
+endif()
+
+option(CW_HEADER_CTOR_STRING_BATCH "Batch nested string defaults (benchmark only)" ON)
+option(CW_HEADER_CTOR_REFERENCE_SPELLING "Reuse relative target spelling (benchmark only)" OFF)
+option(CW_HEADER_CTOR_BATCH_PROFILE "Batch constructor census (benchmark only)" OFF)
+if(CW_HEADER_CTOR_PREFIX_CACHE OR CW_HEADER_CTOR_CENSUS)
+    if(CW_HEADER_CTOR_STRING_BATCH OR CW_HEADER_CTOR_REFERENCE_SPELLING OR CW_HEADER_CTOR_BATCH_PROFILE)
+        message(FATAL_ERROR "Disable previous prefix cache/census for batch experiments")
+    endif()
+endif()
+if(CW_HEADER_CTOR_BATCH_PROFILE AND NOT CW_HEADER_PREPARATION_DIAGNOSTIC)
+    message(FATAL_ERROR "Batch census requires Header diagnostic")
+endif()
+foreach(flag CW_HEADER_CTOR_STRING_BATCH CW_HEADER_CTOR_REFERENCE_SPELLING CW_HEADER_CTOR_BATCH_PROFILE)
+    if(${flag})
+        target_compile_definitions(ServerEngineV4PublishBenchmark PRIVATE ${flag}=1)
+    endif()
+endforeach()
+
+if(NOT CW_HEADER_CTOR_STRING_BATCH)
+    message(FATAL_ERROR "Production integration requires CW_HEADER_CTOR_STRING_BATCH=ON")
+endif()

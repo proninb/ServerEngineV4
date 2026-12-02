@@ -1,3 +1,4 @@
+#include "../../publish_production_options.hpp"
 #pragma once
 // Windows Server-only optional derived cache. No Graph, ABI or VAR3 format change.
 #include "task_catalog_cache_record.hpp"
@@ -118,7 +119,7 @@ inline bool prepare(const project_artifact_layout& layout,const compiled_project
     using clock=std::chrono::steady_clock;
     const auto start=clock::now();
     const auto elapsed=[&](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
-    const bool trace=audit || (std::getenv("CW_TASK_CATALOG_CACHE_AUDIT")!=nullptr);
+    const bool trace=audit || (::cw::server::production_publish::option("CW_TASK_CATALOG_CACHE_AUDIT")!=nullptr);
     output.cached={}; output.mapping.reset(); output.built.clear();
     std::filesystem::path path;
     digest key{};
@@ -130,7 +131,7 @@ inline bool prepare(const project_artifact_layout& layout,const compiled_project
         status,reason,output.bytes().size(),key_ms,read_ms,build_ms,write_ms,elapsed(start));};
     try {
         const auto begin=clock::now();
-        const char* disabled=std::getenv("CW_TASK_CATALOG_CACHE_DISABLE");
+        const char* disabled=::cw::server::production_publish::option("CW_TASK_CATALOG_CACHE_DISABLE");
         if(disabled&&std::string_view(disabled)=="1") reason="disabled";
         else if((path=cache_path(layout)).empty()) reason="cache_path";
         else { key=key_for(graph,bindings,runtime); eligible=true; reason=allow_read?"missing_or_invalid":"publish"; }

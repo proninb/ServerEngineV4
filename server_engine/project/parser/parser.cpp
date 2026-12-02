@@ -1,3 +1,6 @@
+#include "../construction/source_replay_batch.hpp"
+#include "../construction/header_binding_preparation.hpp"
+#include "../construction/execution_lanes.hpp"
 #include "char_array_value.hpp"
 #include "parser.hpp"
 #ifdef CW_CANONICALIZER_TRACE
@@ -5760,9 +5763,17 @@ server_status apply_header_relative_bindings(
             return server_status::project_configuration_invalid;
         };
         {
+            source_replay_batch01::phase phase("binding_prepare");
             CW_SOURCE_PROFILE(header_bind_prepare);
-            source_endpoint_resolver resolver{G};
-            const auto decode = [&](string_id path, type_ref owner, source_typed_endpoint& endpoint) {
+            namespace hp = header_binding_preparation01;
+            using member_cache = hp::cache<type_ref, endpoint_path_step>;
+            const unsigned workers = roots.empty() ? 1 : hp::workers();
+            const bool memo = !roots.empty() && hp::memo_enabled();
+            if (workers != 1 && workers != 2 && workers != 4 && workers != 8)
+                return server_status::project_configuration_invalid;
+            if (workers > execution_lane_capacity()) return server_status::project_configuration_invalid;
+            const auto decode = [&](source_endpoint_resolver& resolver, member_cache& cache,
+                                    string_id path, type_ref owner, source_typed_endpoint& endpoint) {
                 endpoint.type = endpoint.object_type = owner;
                 constructor_path_reader reader{strings.get(path)};
                 source_endpoint_resolver::failure error;
@@ -5778,28 +5789,33 @@ server_status apply_header_relative_bindings(
                         status = resolver.append_index(endpoint, array, index, error);
                         if (!succeeded(status)) return status;
                     } else {
-                        type_handle record, declaring;
-                        auto status = resolver.prepare_member(endpoint, record, error);
-                        if (!succeeded(status)) return status;
-                        status = resolver.append_member(endpoint, record, strings.find(field), declaring, error);
+                        const auto status = cache.member(endpoint, field, [&]() {
+                            type_handle record, declaring;
+                            auto result = resolver.prepare_member(endpoint, record, error);
+                            if (!succeeded(result)) return result;
+                            return resolver.append_member(endpoint, record, strings.find(field), declaring, error);
+                        }, [] { return server_status::success; });
                         if (!succeeded(status)) return status;
                     }
                 }
                 return server_status::success;
             };
-            for (const auto& binding : bindings) {
-                CW_SOURCE_BIND_COUNT(bindings_visited);
+            // Each worker owns a resolver/cache; G and strings are read-only here.
+            // Only the caller inserts by_type, in original binding order.
+            const auto prepare_one = [&](const header_relative_binding_v2& binding,
+                                         source_endpoint_resolver& resolver, member_cache& cache,
+                                         resolved_binding& resolved) -> std::string_view {
                 const auto owner = G.named(G.find_type(binding.owner));
-                if (!owner) return fail_binding(binding, "Aggregate reference owner type was not defined");
-                resolved_binding resolved{&binding};
-                auto status = decode(binding.target, owner, resolved.target);
+                if (!owner) return "Aggregate reference owner type was not defined";
+                resolved.source = &binding;
+                auto status = decode(resolver, cache, binding.target, owner, resolved.target);
                 if (!succeeded(status))
-                    return fail_binding(binding, "Invalid target path in Header aggregate reference");
-                status = decode(binding.referent, owner, resolved.referent);
+                    return "Invalid target path in Header aggregate reference";
+                status = decode(resolver, cache, binding.referent, owner, resolved.referent);
                 if (!succeeded(status)) {
                     const auto* object = G.find(G.find_object(binding.static_referent));
                     if (!object)
-                        return fail_binding(binding, "Unknown referent in Header aggregate reference");
+                        return "Unknown referent in Header aggregate reference";
                     resolved.static_referent = binding.static_referent;
                     resolved.referent.path.clear();
                     resolved.referent.type = resolved.referent.object_type = object->type;
@@ -5809,7 +5825,7 @@ server_status apply_header_relative_bindings(
                     (binding.address ? target.kind != derived_type_kind::pointer :
                         (target.kind != derived_type_kind::lvalue_reference &&
                          target.kind != derived_type_kind::rvalue_reference)))
-                    return fail_binding(binding, "Header binding requires a reference or an explicit pointer target");
+                    return "Header binding requires a reference or an explicit pointer target";
                 auto source_type = resolved.referent.type;
                 if (G.derived(source_type, source) &&
                     (source.kind == derived_type_kind::lvalue_reference ||
@@ -5821,16 +5837,79 @@ server_status apply_header_relative_bindings(
                     if (source_type != resolved.referent.type)
                         resolved.referent.path.push_back({0, endpoint_path_step_kind::dereference, {}});
                     if (!append_public_base_path(G, source_type, target.child, resolved.referent.path))
-                        return fail_binding(binding, "Header aggregate reference types differ");
+                        return "Header aggregate reference types differ";
                     type_ref base = target.child;
                     derived_type_record qualifier;
                     while (G.derived(base, qualifier) && (qualifier.kind == derived_type_kind::const_qualified ||
                             qualifier.kind == derived_type_kind::volatile_qualified)) base = qualifier.child;
                     resolved.referent.type = base;
                 }
-                CW_SOURCE_BIND_COUNT(bindings_decoded);
-                by_type.emplace(owner.value(), std::move(resolved));
+                return {};
+            };
+            std::vector<hp::lane_report> reports(workers);
+            const auto started = hp::now();
+            std::uint64_t work_ns = 0, merge_ns = 0;
+            if (workers == 1) {
+                source_endpoint_resolver resolver{G};
+                member_cache cache{memo};
+                for (const auto& binding : bindings) {
+                    CW_SOURCE_BIND_COUNT(bindings_visited);
+                    resolved_binding resolved{&binding};
+                    const auto error = prepare_one(binding, resolver, cache, resolved);
+                    if (!error.empty()) return fail_binding(binding, error);
+                    CW_SOURCE_BIND_COUNT(bindings_decoded);
+                    const auto owner = resolved.target.object_type.value();
+                    by_type.emplace(owner, std::move(resolved));
+                    ++reports[0].done;
+                }
+                work_ns = hp::now()-started;
+                reports[0].stats=cache.stats; reports[0].bytes=cache.bytes(); reports[0].ns=work_ns;
+            } else {
+                struct prepared_item { resolved_binding value{}; std::string_view error{}; };
+                std::vector<prepared_item> prepared(bindings.size());
+                std::vector<std::size_t> failed(workers, bindings.size());
+                std::vector<server_status> statuses(workers, server_status::success);
+                const auto run = [&](std::size_t lane) noexcept {
+                    const auto begin = bindings.size()/workers*lane + (std::min)(lane, bindings.size()%workers);
+                    const auto end = begin + bindings.size()/workers + (lane < bindings.size()%workers ? 1 : 0);
+                    const auto at = hp::now();
+                    auto index=begin;
+                    try {
+                        source_endpoint_resolver resolver{G}; member_cache cache{memo};
+                        for (; index<end; ++index) {
+                            auto& item=prepared[index];
+                            item.error=prepare_one(bindings[index],resolver,cache,item.value);
+                            if (!item.error.empty()) { failed[lane]=index; break; }
+                            ++reports[lane].done;
+                        }
+                        reports[lane].stats=cache.stats; reports[lane].bytes=cache.bytes();
+                    } catch (...) { failed[lane]=index; statuses[lane]=server_status::io_error; }
+                    reports[lane].ns=hp::now()-at;
+                };
+                struct job {
+                    const decltype(run)* fn;
+                    static void invoke(void* context,std::size_t lane) noexcept {
+                        (*static_cast<job*>(context)->fn)(lane);
+                    }
+                } task{&run};
+                execution_lanes lanes;
+                if (!succeeded(lanes.start(workers)) || !succeeded(lanes.run(workers, job::invoke, &task)))
+                    return server_status::io_error;
+                work_ns=hp::now()-started;
+                for (std::size_t lane=0;lane<workers;++lane) {
+                    if (!succeeded(statuses[lane])) return statuses[lane];
+                    if (failed[lane]<bindings.size()) return fail_binding(bindings[failed[lane]],prepared[failed[lane]].error);
+                }
+                const auto merge_started=hp::now();
+                for (auto& item : prepared) {
+                    CW_SOURCE_BIND_COUNT(bindings_visited);
+                    CW_SOURCE_BIND_COUNT(bindings_decoded);
+                    const auto owner=item.value.target.object_type.value();
+                    by_type.emplace(owner,std::move(item.value));
+                }
+                merge_ns=hp::now()-merge_started;
             }
+            if (source_replay_batch01::trace()) hp::report(workers,memo,bindings.size(),reports,work_ns,merge_ns);
         }
         CW_SOURCE_PROFILE(header_bind_apply);
 
@@ -5868,6 +5947,7 @@ server_status apply_header_relative_bindings(
         // Estimate visits from the same structural type domain, without
         // interning paths, changing traversal order, or touching the plan cache.
         // A failed estimate is just a hint miss: normal vector growth remains.
+        source_replay_batch01::phase estimate_phase("reserve_estimate");
         constexpr std::size_t reserve_limit = 32u * 1024u * 1024u;
         constexpr std::size_t unavailable = reserve_limit + 1;
         std::size_t estimate = 0;
@@ -5920,12 +6000,14 @@ server_status apply_header_relative_bindings(
             } catch (...) { estimate_ok = false; }
         }
 
+        estimate_phase.finish();
         override_csr::target_index csr;
         struct batch_guard {
             graph& G; std::size_t before; bool pending = true;
             ~batch_guard() { if (pending) G.abort_default_link_batch(before); }
         } batch{G, default_before};
         {
+            source_replay_batch01::phase phase("csr_build");
             std::vector<override_csr::seed> seeds;
             seeds.reserve(default_before);
             for (const auto& link : G.link_entries()) {
@@ -5936,6 +6018,7 @@ server_status apply_header_relative_bindings(
             csr.build(G.object_count(), seeds);
         }
         const auto finish_csr = [&]() -> server_status {
+            source_replay_batch01::phase phase("finish_index");
             const auto result = G.finish_default_link_batch(default_before);
             if (succeeded(result)) batch.pending = false;
             return result;
@@ -5973,6 +6056,9 @@ server_status apply_header_relative_bindings(
             return resolve_relative(object, object_type, prefix, binding.referent, referent);
         };
         const bool direct = bulk_active && G.publish_direct_materialization_enabled();
+        const unsigned replay_mode = direct ? source_replay_batch01::mode() : 0;
+        source_replay_batch01::counters replay_stats;
+        std::vector<std::uint32_t> replay_targets;
         constexpr std::size_t direct_limit = 256;
         std::array<link_record, direct_limit> direct_links{};
         std::array<file_id, direct_limit> direct_files{};
@@ -5988,6 +6074,16 @@ server_status apply_header_relative_bindings(
             if (!succeeded(status)) return status;
             pending_count = 0;
             return server_status::success;
+        };
+        // Prior successful ordered append proved this exact Type/endpoint recipe.
+        // Static referent is fixed by the immutable binding; instance WHO changes only.
+        const auto queue_known = [&](identity_ref object, const auto& op) -> server_status {
+            const auto& binding = *op.binding;
+            direct_links[pending_count] = {{binding.static_referent ? binding.static_referent : object, op.referent}, {object, op.target}};
+            direct_files[pending_count] = binding.source->file;
+            ++pending_count;
+            CW_SOURCE_BIND_COUNT(links_created);
+            return pending_count == direct_limit ? flush_direct() : server_status::success;
         };
         const auto emit_csr = [&](type_ref object_type, const resolved_binding& binding,
                                    object_endpoint target, object_endpoint& referent, auto&& resolve_source) -> server_status {
@@ -6076,8 +6172,32 @@ server_status apply_header_relative_bindings(
 
         // Capture actual first-instance traversal, including skipped targets.
         // Never resolve a skipped referent until a later fresh target needs it.
-        const auto replay_compiled = [&](identity_ref object, type_ref object_type, auto& plan) -> server_status {
-            for (auto& op : compiled_plans.entries(plan)) {
+        const auto replay_compiled = [&](identity_ref object, type_ref object_type, auto& plan, bool no_overrides) -> server_status {
+            auto entries = compiled_plans.entries(plan);
+            // Full-range shortcut needs BOTH exact uniqueness and successful prior
+            // resolution of every recipe, plus proof of no explicit Source targets.
+            if (replay_mode == 2 && no_overrides && !entries.empty() &&
+                source_replay_batch01::ready(plan, entries, replay_targets)) {
+                for (const auto& op : entries) {
+                    const auto status = queue_known(object, op);
+                    if (!succeeded(status)) return status;
+                }
+                replay_stats.whole += entries.size();
+                ++replay_stats.whole_objects;
+                return server_status::success;
+            }
+            for (auto& op : entries) {
+                if (replay_mode != 0 && op.referent) {
+                    const auto decision = csr.claim(op.target.value(), G.member_count(), G.endpoint_path_count());
+                    if (decision != override_csr::decision::fresh) {
+                        CW_SOURCE_BIND_COUNT(links_skipped);
+                        continue;
+                    }
+                    const auto status = queue_known(object, op);
+                    if (!succeeded(status)) return status;
+                    ++replay_stats.known;
+                    continue;
+                }
                 const auto& binding = *op.binding;
                 const auto saved_prefix = compiled_plans.prefix(op);
                 const object_endpoint target{object, op.target};
@@ -6096,9 +6216,9 @@ server_status apply_header_relative_bindings(
             }
             return server_status::success;
         };
-        const auto apply_object = [&](identity_ref object, type_ref type) -> server_status {
+        const auto apply_object = [&](identity_ref object, type_ref type, bool no_overrides) -> server_status {
             if (auto* cached = compiled_plans.find(type.value()); cached && cached->ready)
-                return replay_compiled(object, type, *cached);
+                return replay_compiled(object, type, *cached, no_overrides);
             if (!compiled_plans.start(type.value()))
                 return apply(apply, object, type, type);
             const auto status = apply(apply, object, type, type);
@@ -6116,7 +6236,7 @@ server_status apply_header_relative_bindings(
                 if (found == nullptr) continue;
                 const auto type = found->type;
                 csr.begin(i, G.member_count(), G.endpoint_path_count());
-                const auto status = apply_object(G.identity(object), type);
+                const auto status = apply_object(G.identity(object), type, replay_mode == 2 && !csr.has_seeds(i));
                 if (!succeeded(status)) return status;
             }
             return server_status::success;
@@ -6136,6 +6256,7 @@ server_status apply_header_relative_bindings(
             (void)G.reserve_publish_default_links(estimate);
             (void)deferred.reserve_publish_contributions(estimate);
         }
+        source_replay_batch01::phase apply_phase("apply_roots");
         std::size_t previous_end = roots.front().begin;
         for (const auto& root : roots) {
             if (root.begin != previous_end || root.end < root.begin || root.end > G.object_count())
@@ -6151,8 +6272,11 @@ server_status apply_header_relative_bindings(
             previous_end = root.end;
         }
         if (previous_end != G.object_count()) return server_status::project_configuration_invalid;
+        apply_phase.finish();
         const auto indexed = finish_csr();
         if (!succeeded(indexed)) return indexed;
+        replay_stats.report(replay_mode, G.link_count()-default_before);
+        source_replay_batch01::phase merge_phase("merge_provenance");
         return sources.merge_deferred_links(deferred);
     }
     catch (...) { return server_status::io_error; }
@@ -6306,6 +6430,9 @@ server_status parse_semantic_project(
         telemetry->detailed_source;
 
     if (publish_frontend_v2) {
+#ifdef CW_HEADER_PREPARATION_PROFILE
+        header_parser_v2_profile header_preparation_profile{};
+#endif
         preprocessor_v2_failure preprocessing_failure;
         parser_v2_failure header_failure;
         semantic_preprocessor_v2 input{
@@ -6347,7 +6474,11 @@ server_status parse_semantic_project(
             header_failure = {};
             status = input.start(root);
             if (succeeded(status)) {
+#ifdef CW_HEADER_PREPARATION_PROFILE
+                header_parser_v2 parser{input, identities, G, &header_failure, &header_preparation_profile};
+#else
                 header_parser_v2 parser{input, identities, G, &header_failure};
+#endif
                 parser.set_warnings(warnings);
                 parser.set_template_definitions(template_definitions);
                 parser.set_provenance(&sources);
@@ -6402,6 +6533,79 @@ server_status parse_semantic_project(
             if (telemetry != nullptr)
                 telemetry->header_v2_active_includes += input.active_include_count();
         }
+#ifdef CW_HEADER_CTOR_CENSUS
+        std::fprintf(stderr, "CW_HEADER_CTOR_PROFILE ctor_tokens=%llu ctor_direct=%llu ctor_body=%llu ctor_initializers=%llu ctor_nested_apply=%llu ctor_nested_waiting=%llu ctor_referent=%llu ctor_prefix_eligible=%llu ctor_prefix_hits=%llu ctor_prefix_misses=%llu ctor_target_dropped=%llu ctor_direct_apply_calls=%llu ctor_direct_apply_samples=%llu ctor_direct_apply_sample_ms=%.9f ctor_nested_apply_calls=%llu ctor_nested_apply_samples=%llu ctor_nested_apply_sample_ms=%.9f ctor_targets=%llu ctor_shapes=%llu\n",
+            static_cast<unsigned long long>(header_preparation_profile.ctor_tokens),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_direct),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_body),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_initializers),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_nested_apply),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_nested_waiting),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_referent),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_prefix_eligible),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_prefix_hits),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_prefix_misses),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_target_dropped),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_direct_apply_calls),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_direct_apply_samples),
+            header_preparation_profile.ctor_direct_apply_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.ctor_nested_apply_calls),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_nested_apply_samples),
+            header_preparation_profile.ctor_nested_apply_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.ctor_targets.size()),
+            static_cast<unsigned long long>(header_preparation_profile.ctor_shapes.size()));
+#endif
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+        std::fprintf(stderr, "CW_HEADER_CTOR_BATCH_PROFILE string_assignments=%llu string_bytes=%llu batch_assignments=%llu batch_bytes=%llu batch_fallback_bytes=%llu relative_requests=%llu relative_eligible=%llu relative_hits=%llu relative_misses=%llu relative_bypass=%llu\n",
+            static_cast<unsigned long long>(header_preparation_profile.batch_string_assignments),
+            static_cast<unsigned long long>(header_preparation_profile.batch_string_bytes),
+            static_cast<unsigned long long>(header_preparation_profile.batch_batch_assignments),
+            static_cast<unsigned long long>(header_preparation_profile.batch_batch_bytes),
+            static_cast<unsigned long long>(header_preparation_profile.batch_batch_fallback_bytes),
+            static_cast<unsigned long long>(header_preparation_profile.batch_relative_requests),
+            static_cast<unsigned long long>(header_preparation_profile.batch_relative_eligible),
+            static_cast<unsigned long long>(header_preparation_profile.batch_relative_hits),
+            static_cast<unsigned long long>(header_preparation_profile.batch_relative_misses),
+            static_cast<unsigned long long>(header_preparation_profile.batch_relative_bypass));
+#endif
+#ifdef CW_HEADER_PREPARATION_PROFILE
+        std::fprintf(stderr, "CW_HEADER_PREP_PROFILE identity_lookup_calls=%llu identity_lookup_samples=%llu identity_lookup_sample_ms=%.9f named_resolution_calls=%llu named_resolution_samples=%llu named_resolution_sample_ms=%.9f intrinsic_parse_calls=%llu intrinsic_parse_samples=%llu intrinsic_parse_sample_ms=%.9f type_tail_calls=%llu type_tail_samples=%llu type_tail_sample_ms=%.9f member_name_calls=%llu member_name_samples=%llu member_name_sample_ms=%.9f member_initializer_calls=%llu member_initializer_samples=%llu member_initializer_sample_ms=%.9f member_append_calls=%llu member_append_samples=%llu member_append_sample_ms=%.9f advance_calls=%llu advance_samples=%llu advance_sample_ms=%.9f type_calls=%llu type_samples=%llu type_sample_ms=%.9f member_calls=%llu member_samples=%llu member_sample_ms=%.9f constructor_calls=%llu constructor_ms=%.9f graph_define_calls=%llu graph_defined_members=%llu graph_define_ms=%.9f\n",
+            static_cast<unsigned long long>(header_preparation_profile.identity_lookup_calls),
+            static_cast<unsigned long long>(header_preparation_profile.identity_lookup_samples),
+            header_preparation_profile.identity_lookup_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.named_resolution_calls),
+            static_cast<unsigned long long>(header_preparation_profile.named_resolution_samples),
+            header_preparation_profile.named_resolution_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.intrinsic_parse_calls),
+            static_cast<unsigned long long>(header_preparation_profile.intrinsic_parse_samples),
+            header_preparation_profile.intrinsic_parse_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.type_tail_calls),
+            static_cast<unsigned long long>(header_preparation_profile.type_tail_samples),
+            header_preparation_profile.type_tail_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.member_name_calls),
+            static_cast<unsigned long long>(header_preparation_profile.member_name_samples),
+            header_preparation_profile.member_name_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.member_initializer_calls),
+            static_cast<unsigned long long>(header_preparation_profile.member_initializer_samples),
+            header_preparation_profile.member_initializer_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.member_append_calls),
+            static_cast<unsigned long long>(header_preparation_profile.member_append_samples),
+            header_preparation_profile.member_append_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.advance_calls),
+            static_cast<unsigned long long>(header_preparation_profile.advance_samples),
+            header_preparation_profile.advance_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.type_calls),
+            static_cast<unsigned long long>(header_preparation_profile.type_samples),
+            header_preparation_profile.type_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.member_calls),
+            static_cast<unsigned long long>(header_preparation_profile.member_samples),
+            header_preparation_profile.member_sample_ms,
+            static_cast<unsigned long long>(header_preparation_profile.constructor_calls),
+            header_preparation_profile.constructor_ms,
+            static_cast<unsigned long long>(header_preparation_profile.graph_define_calls),
+            static_cast<unsigned long long>(header_preparation_profile.graph_defined_members),
+            header_preparation_profile.graph_define_ms);
+#endif
         if (telemetry != nullptr) {
             telemetry->header_v2_definitions = v2_publication_stats.record_definitions;
             telemetry->header_v2_aliases = v2_publication_stats.intrinsic_aliases;

@@ -36,6 +36,10 @@ public:
         generation=2*(std::uint64_t(object)+1);
         for(auto i=offsets[object];i<offsets[object+1];++i) stamp(targets[i],member_limit,path_limit)=generation;
     }
+    [[nodiscard]] bool has_seeds(std::size_t object) const {
+        if (object >= offsets.size() || offsets.size()-object < 2) throw std::invalid_argument("CSR object");
+        return offsets[object] != offsets[object+1];
+    }
     decision claim(std::uint32_t raw, std::size_t member_limit, std::size_t path_limit) {
         if (!generation) throw std::logic_error("CSR not started");
         auto& s=stamp(raw,member_limit,path_limit);

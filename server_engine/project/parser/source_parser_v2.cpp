@@ -1,4 +1,6 @@
+#include "../construction/source_replay_batch.hpp"
 #include "source_token_binding_policy.hpp"
+#include "source_typed_path_cache.hpp"
 #include "../construction/source_index_audit.hpp"
 #include "../construction/publish_source_profile.hpp"
 #ifdef CW_SOURCE_PATH_INTERN_PROFILE
@@ -367,6 +369,12 @@ public:
         // SOURCE-V2-PERF-01-INPUT-TELEMETRY: detailed token clocks only
         // in explicit publish-profile, never in normal PUBLISH/publish-stage.
         input_profile.detailed_source = t != nullptr && t->detailed_source;
+        path_on=typed_path01::flag("CW_TYPED_PATH_CACHE");
+        type_on=typed_path01::flag("CW_TYPED_RECORD_MEMO");
+        path_audit=typed_path01::flag("CW_TYPED_PATH_COUNTS");
+        endpoint_resolver.set_experiment_type_memo(type_on,path_audit);
+        cache_ready=canonical_paths.start(path_on,path_audit) && index_paths.start(path_on,path_audit);
+
     }
 
 #ifdef CW_SOURCE_V2_STRING_PATH_REUSE_01
@@ -449,6 +457,8 @@ public:
     // counters; benchmark counters continue to describe one canonical replay.
     // One Source replay only. No deferred binding and no second Graph.
     [[nodiscard]] server_status parse(file_id root) noexcept {
+        if (!cache_ready) return server_status::io_error;
+
         CW_SOURCE_PROFILE_ROOT(root.value());
         CW_INDEX_ROOT();
         clear_visible_binding();
@@ -2117,6 +2127,55 @@ private:
         return read_endpoint_suffix(output);
     }
 
+    using index_recipe = typed_path01::index_recipe<type_ref,derived_type_record,endpoint_path_step>;
+    using canonical_cache = typed_path01::cache<endpoint_path_step,endpoint_path_handle,typed_path01::path_key,65536,4>;
+    using index_cache = typed_path01::cache<endpoint_path_step,index_recipe,typed_path01::index_key,4096,0>;
+    canonical_cache canonical_paths;
+    index_cache index_paths;
+    bool path_on=false,type_on=false,path_audit=false,cache_ready=true;
+    [[nodiscard]] server_status prepare_index_cached(endpoint& output, derived_type_record& array,
+        source_endpoint_resolver::failure& error) noexcept {
+        if (!path_on) return endpoint_resolver.prepare_index(output,array,error);
+        const auto depth=output.path.size();
+        const typed_path01::index_key key{output.type.value(),depth};
+        const auto hash=typed_path01::mix(key.type,key.depth);
+        index_recipe recipe;
+        if (index_paths.lookup(key,hash,{},recipe)) {
+            try {output.path.insert(output.path.end(),recipe.delta.begin(),recipe.delta.begin()+recipe.count);}
+            catch (...) {return server_status::io_error;}
+            output.type=recipe.type;array=recipe.array;error=source_endpoint_resolver::failure::none;
+            return server_status::success;
+        }
+        const auto status=endpoint_resolver.prepare_index(output,array,error);
+        if(succeeded(status) && output.path.size()>=depth && output.path.size()-depth<=recipe.delta.size()) {
+            recipe.type=output.type;recipe.array=array;recipe.count=output.path.size()-depth;
+            std::copy(output.path.begin()+depth,output.path.end(),recipe.delta.begin());
+            index_paths.remember(key,hash,{},recipe);
+        }
+        return status;
+    }
+    [[nodiscard]] server_status intern_cached(type_ref root,std::span<const endpoint_path_step> steps,
+        type_ref value,endpoint_path_handle& result) noexcept {
+        if(!path_on) return G.intern_resolved_endpoint_path(root,steps,value,result);
+        const typed_path01::path_key key{root.value(),value.value()};
+        const auto hash=typed_path01::path_hash(key,steps);
+        if(canonical_paths.lookup(key,hash,steps,result)) return server_status::success;
+        const auto status=G.intern_resolved_endpoint_path(root,steps,value,result);
+        if(succeeded(status)) canonical_paths.remember(key,hash,steps,result);
+        return status;
+    }
+public:
+    void report_typed_path_cache() const noexcept {
+        if (!path_audit) return;
+        const auto& p=canonical_paths.stats;const auto& i=index_paths.stats;
+        std::fprintf(stderr,"CW_TYPED_PATH_RESULT path=%d type=%d audit=%d canonical_requests=%llu canonical_hits=%llu canonical_misses=%llu canonical_bypass=%llu canonical_stores=%llu index_requests=%llu index_hits=%llu index_misses=%llu index_bypass=%llu index_stores=%llu record_requests=%llu record_hits=%llu canonical_bytes=%llu index_bytes=%llu record_bytes=%llu\n",
+            int(path_on),int(type_on),int(path_audit),
+            (unsigned long long)p.requests,(unsigned long long)p.hits,(unsigned long long)p.misses,(unsigned long long)p.bypass,(unsigned long long)p.stores,
+            (unsigned long long)i.requests,(unsigned long long)i.hits,(unsigned long long)i.misses,(unsigned long long)i.bypass,(unsigned long long)i.stores,
+            (unsigned long long)endpoint_resolver.experiment_requests(),(unsigned long long)endpoint_resolver.experiment_hits_count(),
+            (unsigned long long)canonical_paths.bytes(),(unsigned long long)index_paths.bytes(),(unsigned long long)endpoint_resolver.experiment_bytes());
+    }
+private:
     [[nodiscard]] server_status read_endpoint_suffix(endpoint& output) noexcept {
         auto& steps = output.path;
         source_endpoint_resolver::failure resolver_error;
@@ -2129,7 +2188,7 @@ private:
                 return fail(parser_failure_kind::syntax, "Numeric member selectors are unsupported; use an ordinary C++ member or array index");
             if (at(token_kind::l_bracket)) {
                 derived_type_record d;
-                status = endpoint_resolver.prepare_index(output, d, resolver_error);
+                status = prepare_index_cached(output, d, resolver_error);
                 if (!succeeded(status)) return endpoint_status(status, resolver_error);
                 status = advance(); if (!succeeded(status)) return status;
                 const bool negative = at(token_kind::minus);
@@ -2215,7 +2274,7 @@ private:
                 static_cast<std::uint32_t>(steps.front().value))};
         } else {
             endpoint_path_handle path;
-            const auto interned = G.intern_resolved_endpoint_path(
+            const auto interned = intern_cached(
                 output.object_type, steps, output.type, path);
             if (!succeeded(interned))
                 return fail(parser_failure_kind::semantic, "Invalid Source endpoint path");
@@ -2813,6 +2872,7 @@ server_status parse_source_roots_v2(
         decoded.ready() ? &decoded : nullptr, templates};
     // Canonical one-pass Source binding: one G, direct commitments.
     // Undeclared forward references fail when encountered.
+    source_replay_batch01::phase roots_phase("explicit_roots");
     std::vector<header_binding_root_range> binding_roots;
     for (std::size_t i = 0; i < frontend_root_count; ++i) {
         const file_id root{static_cast<std::uint32_t>(i + 1)};
@@ -2824,7 +2884,9 @@ server_status parse_source_roots_v2(
         try { binding_roots.push_back({root, first_object, G.object_count()}); }
         catch (...) { return server_status::io_error; }
     }
+    parser.report_typed_path_cache();
     const auto externs_valid = parser.validate_externs();
+    roots_phase.finish();
     if (!succeeded(externs_valid)) return externs_valid;
 #ifdef CW_SOURCE_PATH_INTERN_PROFILE
     // Deferred Header relative bindings are not explicit Source endpoints.
@@ -2836,6 +2898,7 @@ server_status parse_source_roots_v2(
     // Prepare once against the final type domain, then apply to the objects
     // owned by each original root. No Source statements are replayed.
     if (templates != nullptr) {
+        source_replay_batch01::phase binding_phase("deferred_bindings");
         const auto bound = apply_header_relative_bindings(templates->relative_bindings,
             strings, G, sources, G.object_count(), failure, binding_roots);
         if (!succeeded(bound)) return bound;

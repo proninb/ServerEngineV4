@@ -8,6 +8,8 @@
 #pragma once
 
 #include "project_artifact.hpp"
+#include "shared_link_index_experiment.hpp"
+#include <source_location>
 #include "../assign/assign_table.hpp"
 #include "../source/source_map.hpp"
 #include "../graph/indexed_record.hpp"
@@ -27,6 +29,7 @@ class graph_dense_projection;
 class source_map_overlay_view;
 
 inline constexpr std::uint32_t compiled_project_format_version = 32;
+inline constexpr std::uint32_t compiled_project_shared_format_version = 33;
 
 inline constexpr std::size_t
 compiled_project_header_size = 256;
@@ -122,6 +125,8 @@ enum class compiled_project_section : std::uint32_t {
     runtime_initialization_bytes = 66,
 };
 
+class compiled_project_view;
+
 struct compiled_project_runtime_type_counts final {
     std::uint64_t type_apis = 0;
     std::uint64_t relative_references = 0;
@@ -179,6 +184,7 @@ private:
         std::uint64_t source_path_bytes = 0;
         std::uint64_t constructor_default_count = 0;
         bool compact_link_index = false;
+        std::uint64_t shared_link_index_words = 0;
     };
 
     [[nodiscard]] static compiled_project_image_result
@@ -199,6 +205,7 @@ private:
         sections{};
 
     std::size_t size_value = 0;
+    std::vector<std::uint32_t> shared_link_index_words;
 
     friend compiled_project_image_result
     prepare_compiled_project_layout(const string_table &,
@@ -240,7 +247,7 @@ private:
                                   const file_context &,
                                   const source_map &,
                                   const compiled_project_layout &,
-                                  std::span<std::byte>) noexcept;
+                                  std::span<std::byte>, compiled_project_view*) noexcept;
 };
 
 // Read-only query view over one mapped/immutable compiled.bin image.
@@ -253,12 +260,14 @@ public:
     compiled_project_view() noexcept = default;
 
     [[nodiscard]] compiled_project_image_result bind(
-        std::span<const std::byte> image) noexcept;
+        std::span<const std::byte> image,
+        std::source_location caller = std::source_location::current()) noexcept;
 
     // Trusted current-format attachment used by LOAD.
     // No format validation, CRC, semantic audit, deserialization or copy.
     void attach(
-        std::span<const std::byte> image) noexcept;
+        std::span<const std::byte> image,
+        std::source_location caller = std::source_location::current()) noexcept;
 
     void reset() noexcept;
 
@@ -269,7 +278,7 @@ public:
     // Deep/cold integrity + semantic audit. bind() is a cold verifier used by
     // PUBLISH/tests. LOAD uses attach() and trusts the current internal image.
     [[nodiscard]] compiled_project_image_result
-    verify_contents() const noexcept;
+    verify_contents(std::source_location caller = std::source_location::current()) const noexcept;
 
     [[nodiscard]] std::size_t string_count() const noexcept {
         return string_count_value;
@@ -630,6 +639,9 @@ public:
     // PUBLISH owns a fresh dense semantic image; its physical producer can
     // read immutable slots directly without re-probing the query index twice.
     friend class shm_runtime_v2_link_builder;
+    friend class shm_type_batch_builder;
+    // Structural record read; the Type builder must validate the complete target path and value.
+    bool constructor_default_header_at(std::size_t index, constructor_default& output) const noexcept;
     struct section_view final {
         const std::byte* data = nullptr;
         std::uint64_t count = 0;
@@ -667,6 +679,7 @@ public:
     [[nodiscard]] type_ref type_ref_from_raw(
         std::uint32_t value) const noexcept;
 
+    shared_link_index_experiment::View shared_link_index;
     std::span<const std::byte> bytes;
     section_view sections[
         compiled_project_directory_count]{};
@@ -706,5 +719,6 @@ encode_compiled_project_image(const string_table &strings,
                               const file_context &files,
                               const source_map &sources,
                               const compiled_project_layout &layout,
-                              std::span<std::byte> output) noexcept;
+                              std::span<std::byte> output,
+                              compiled_project_view* validated = nullptr) noexcept;
 }

@@ -29,7 +29,9 @@
 #include <utility>
 #include <vector>
 
+#include "../shm/runtime_plan_profile.hpp"
 namespace cw::server {
+namespace rpp01 = runtime_plan_profile01;
 
 namespace {
 
@@ -974,9 +976,9 @@ server_status create_resident_project(
     const auto layout_started =
         clock_type::now();
 
-    attach_shm_layout_columns(
+    rpp01::measured("resident_layout", [&]() { return attach_shm_layout_columns(
         runtime_project,
-        v2_layout);
+        v2_layout); });
 
     const auto layout_finished =
         clock_type::now();
@@ -998,7 +1000,7 @@ server_status create_resident_project(
         clock_type::now();
 
     const auto prepared_runtime =
-        prepare_shm_runtime_v2_persisted(
+        rpp01::measured("resident_prepare", [&]() { return prepare_shm_runtime_v2_persisted(
             runtime_project,
             settings.abi,
             v2_layout,
@@ -1006,7 +1008,7 @@ server_status create_resident_project(
             telemetry != nullptr
                 ? &telemetry->
                     runtime_v2_prepare
-                : nullptr);
+                : nullptr); });
 
     const auto prepare_finished =
         clock_type::now();
@@ -1166,11 +1168,11 @@ server_status create_resident_project(
         clock_type::now();
 
     const auto created =
-        shared_memory.create(
+        rpp01::measured("resident_shm_create", [&]() { return shared_memory.create(
             settings.shm.name,
             mapping_size,
             static_cast<std::uintptr_t>(
-                settings.shm.fixed_base_address));
+                settings.shm.fixed_base_address)); });
 
     const auto shm_create_finished =
         clock_type::now();
@@ -1213,7 +1215,7 @@ server_status create_resident_project(
         clock_type::now();
 
     const auto canonical =
-        materialize_shm_runtime_v2_canonical(
+        rpp01::measured("resident_canonical", [&]() { return materialize_shm_runtime_v2_canonical(
             v2_runtime,
             settings.abi,
             v2_layout,
@@ -1221,7 +1223,7 @@ server_status create_resident_project(
             telemetry != nullptr
                 ? &telemetry->
                     runtime_v2_canonical
-                : nullptr);
+                : nullptr); });
 
     const auto canonical_finished =
         clock_type::now();
@@ -1263,7 +1265,7 @@ server_status create_resident_project(
     std::size_t link_mark_lanes = 1;
 
     const auto links_marked =
-        runtime_mark_links_parallel(
+        rpp01::measured("resident_mark_links", [&]() { return runtime_mark_links_parallel(
             v2_runtime,
             settings.abi,
             v2_layout,
@@ -1272,7 +1274,7 @@ server_status create_resident_project(
                 ? &telemetry->
                     runtime_v2_links
                 : nullptr,
-            link_mark_lanes);
+            link_mark_lanes); });
 
     const auto links_mark_finished =
         clock_type::now();
@@ -1353,7 +1355,7 @@ server_status create_resident_project(
 #endif
 
     const auto objects =
-        runtime_materialize_objects_parallel(
+        rpp01::measured("resident_objects", [&]() { return runtime_materialize_objects_parallel(
             v2_runtime,
             settings.abi,
             v2_layout,
@@ -1362,7 +1364,7 @@ server_status create_resident_project(
                 ? &telemetry->
                     runtime_v2_objects
                 : nullptr,
-            object_lanes);
+            object_lanes); });
 
     const auto objects_finished =
         clock_type::now();
@@ -1405,7 +1407,7 @@ server_status create_resident_project(
         clock_type::now();
 
     const auto links =
-        materialize_shm_runtime_v2_links(
+        rpp01::measured("resident_links", [&]() { return materialize_shm_runtime_v2_links(
             v2_runtime,
             settings.abi,
             v2_layout,
@@ -1413,7 +1415,7 @@ server_status create_resident_project(
             telemetry != nullptr
                 ? &telemetry->
                     runtime_v2_links
-                : nullptr);
+                : nullptr); });
 
     const auto links_finished =
         clock_type::now();
@@ -1455,7 +1457,7 @@ server_status create_resident_project(
         clock_type::now();
 
     const auto initializations =
-        materialize_shm_runtime_v2_initializations(
+        rpp01::measured("resident_initializations", [&]() { return materialize_shm_runtime_v2_initializations(
             v2_runtime,
             settings.abi,
             v2_layout,
@@ -1463,7 +1465,7 @@ server_status create_resident_project(
             telemetry != nullptr
                 ? &telemetry->
                     runtime_v2_initializations
-                : nullptr);
+                : nullptr); });
 
     const auto initializations_finished =
         clock_type::now();
@@ -1514,12 +1516,12 @@ server_status create_resident_project(
     runtime_binding_index bindings;
 
     const auto bindings_ready =
-        prepare_runtime_bindings(
+        rpp01::measured("resident_bindings", [&]() { return prepare_runtime_bindings(
             compiled,
             v2_layout,
             settings.abi,
             settings.shm.fixed_base_address,
-            bindings);
+            bindings); });
 
     if (!bindings_ready) {
 
@@ -1543,13 +1545,13 @@ server_status create_resident_project(
 
     try {
         output =
-            std::make_unique<project>(
+            rpp01::measured("resident_project", [&]() { return std::make_unique<project>(
                 project_path,
                 std::move(compiled_mapping),
                 compiled,
                 std::move(shared_memory),
                 std::move(bindings),
-                runtime_size);
+                runtime_size); });
     }
     catch (...) {
         diagnostics.emit(

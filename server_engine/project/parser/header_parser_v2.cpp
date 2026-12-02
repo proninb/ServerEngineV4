@@ -149,6 +149,9 @@ bool header_parser_v2::at(
 }
 
 server_status header_parser_v2::consume() noexcept {
+#ifdef CW_HEADER_CTOR_CENSUS
+    if (profile && in_ctor_census) ++profile->ctor_tokens;
+#endif
     if (has_split_greater) {
         has_split_greater = false;
         return server_status::success;
@@ -2577,8 +2580,34 @@ server_status header_parser_v2::apply_nested_operation(
     const nested_operation& operation,
     std::span<const member_record> members,
     const record_member_name_set& names,
-    record_nested_state& nested) noexcept {
+    record_nested_state& nested
+#ifdef CW_HEADER_CTOR_STRING_BATCH
+    , ctor_string_prefix* prepared
+#endif
+    ) noexcept {
 
+#ifdef CW_HEADER_CTOR_CENSUS
+    if (profile && in_ctor_census) {
+        ++profile->ctor_nested_apply;
+        if (operation.referent) ++profile->ctor_referent;
+        try {
+            std::string key, shape;
+            auto put = [](std::string& dest, std::uint64_t v) {
+                for (unsigned i = 0; i < 8; ++i) dest.push_back(static_cast<char>((v >> (8*i)) & 255u));
+            };
+            put(key, operation.root.value()); put(shape, operation.root.value());
+            for (const auto& step : operation.path) {
+                put(key, step.name.value()); put(key, step.index);
+                put(shape, step.name.value()); put(shape, step.name ? step.index : 0);
+            }
+            profile->ctor_targets.insert(std::move(key)); profile->ctor_shapes.insert(std::move(shape));
+        } catch (...) { ++profile->ctor_target_dropped; }
+    }
+    header_v2_detail_probe nested_probe(in_ctor_census ? profile : nullptr,
+        &header_parser_v2_profile::ctor_nested_apply_calls,
+        &header_parser_v2_profile::ctor_nested_apply_samples,
+        &header_parser_v2_profile::ctor_nested_apply_sample_ms);
+#endif
     const auto index = names.find(members, operation.root);
     if (index >= members.size() || operation.path.empty()) {
         return server_status::project_configuration_invalid;
@@ -2587,10 +2616,40 @@ server_status header_parser_v2::apply_nested_operation(
     auto type = members[index].type;
     auto& strings = input.semantic_strings();
     std::string spelling;
-    try { spelling.assign(strings.get(operation.root)); }
-    catch (...) { return server_status::io_error; }
-
     if (operation.referent) {
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+        if (profile) profile->batch_relative_requests += 1;
+#endif
+#ifdef CW_HEADER_CTOR_REFERENCE_SPELLING
+        const std::string* prepared_spelling = nullptr;
+        bool eligible = false, hit = false;
+        try {
+            prepared_spelling = &ctor_spelling_cache.get(operation.root.value(), operation.path,
+                spelling, [&](std::string& dest) {
+                    dest.assign(strings.get(operation.root));
+                    for (const auto& step : operation.path) {
+                        if (step.name) {
+                            dest.push_back('.');
+                            dest.append(strings.get(step.name));
+                        } else {
+                            detail::append_ctor_index(dest, static_cast<std::int64_t>(step.index));
+                        }
+                    }
+                }, eligible, hit);
+        } catch (...) { return server_status::io_error; }
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+        if (profile) {
+            if (eligible) {
+                ++profile->batch_relative_eligible;
+                if (hit) ++profile->batch_relative_hits;
+                else ++profile->batch_relative_misses;
+            } else ++profile->batch_relative_bypass;
+        }
+#endif
+#else
+        try { spelling.assign(strings.get(operation.root)); }
+        catch (...) { return server_status::io_error; }
+
         // Reference paths are resolved by the same endpoint decoder as Source
         // after Header types have been defined. Preserve logical indices here.
         try {
@@ -2605,8 +2664,13 @@ server_status header_parser_v2::apply_nested_operation(
                 }
             }
         } catch (...) { return server_status::io_error; }
+#endif
         string_id target;
+#ifdef CW_HEADER_CTOR_REFERENCE_SPELLING
+        const auto status = strings.intern(*prepared_spelling, target);
+#else
         const auto status = strings.intern(spelling, target);
+#endif
         if (!succeeded(status)) return status;
         try {
             templates->relative_bindings.push_back({
@@ -2617,7 +2681,39 @@ server_status header_parser_v2::apply_nested_operation(
         return server_status::success;
     }
 
+    try { spelling.assign(strings.get(operation.root)); }
+    catch (...) { return server_status::io_error; }
+#if defined(CW_HEADER_CTOR_PREFIX_CACHE) || defined(CW_HEADER_CTOR_CENSUS)
+    const std::span<const nested_path_step> ctor_path{operation.path};
+#endif
+#ifdef CW_HEADER_CTOR_PREFIX_CACHE
+    const bool prefix_eligible = active_ctor_prefix && ctor_prefix_cache::eligible(ctor_path);
+    const bool prefix_hit = prefix_eligible && active_ctor_prefix->matches(operation.root.value(), ctor_path);
+    std::size_t first_step = 0;
+    if (prefix_hit) {
+        try { spelling.assign(active_ctor_prefix->spelling); }
+        catch (...) { return server_status::io_error; }
+        type = active_ctor_prefix->type;
+        first_step = ctor_path.size() - 1;
+    }
+#ifdef CW_HEADER_CTOR_CENSUS
+    if (profile && prefix_eligible) {
+        ++profile->ctor_prefix_eligible;
+        if (prefix_hit) ++profile->ctor_prefix_hits;
+        else ++profile->ctor_prefix_misses;
+    }
+#endif
+    for (std::size_t pos = first_step; pos < ctor_path.size(); ++pos) {
+        if (prefix_eligible && !prefix_hit && pos + 1 == ctor_path.size())
+            active_ctor_prefix->remember(operation.root.value(), ctor_path, type, spelling);
+        const auto& step = ctor_path[pos];
+#else
+#ifdef CW_HEADER_CTOR_CENSUS
+    if (profile && in_ctor_census && ctor_path.size() >= 2 && ctor_path.size() <= 9 && !ctor_path.back().name)
+        ++profile->ctor_prefix_eligible;
+#endif
     for (const auto& step : operation.path) {
+#endif
         if (step.name) {
             if (type.kind() != type_ref_kind::named) {
                 return fail_at(parser_v2_failure_kind::unsupported,
@@ -2662,6 +2758,15 @@ server_status header_parser_v2::apply_nested_operation(
                     operation.file, operation.source);
             }
             type = array.child;
+#ifdef CW_HEADER_CTOR_STRING_BATCH
+            if (prepared && &step == &operation.path.back()) {
+                try { prepared->spelling = spelling; }
+                catch (...) { return server_status::io_error; }
+                prepared->leaf = type;
+                prepared->bound = array.payload;
+                prepared->ready = true;
+            }
+#endif
             try {
                 spelling.push_back('[');
                 spelling.append(std::to_string(step.index));
@@ -2671,7 +2776,18 @@ server_status header_parser_v2::apply_nested_operation(
         }
     }
 
+#ifdef CW_HEADER_CTOR_STRING_BATCH
+    return commit_nested_scalar(type, operation.value, operation.file, operation.source, spelling, nested);
+}
+
+server_status header_parser_v2::commit_nested_scalar(type_ref type,
+    construction_value value, file_id file, source_range source,
+    const std::string& spelling, record_nested_state& nested) noexcept {
+    auto& strings = input.semantic_strings();
+    auto normalized = value;
+#else
     auto normalized = operation.value;
+#endif
     type_handle enum_handle;
     const auto* enum_entry = G.named(type, enum_handle) ? G.find(enum_handle) : nullptr;
     if ((type.kind() != type_ref_kind::intrinsic &&
@@ -2680,7 +2796,11 @@ server_status header_parser_v2::apply_nested_operation(
         !construction_compatible(G, type, normalized)) {
         return fail_at(parser_v2_failure_kind::unsupported,
             "Nested constructor assignment requires a writable scalar field and scalar constant",
+#ifdef CW_HEADER_CTOR_STRING_BATCH
+            file, source);
+#else
             operation.file, operation.source);
+#endif
     }
 
     string_id path;
@@ -2737,6 +2857,9 @@ server_status header_parser_v2::append_nested_operation(
         return apply_nested_operation(operation, members, names, nested);
     }
     try {
+#ifdef CW_HEADER_CTOR_CENSUS
+        if (profile && in_ctor_census) ++profile->ctor_nested_waiting;
+#endif
         nested.waiting[operation.root.value()].push_back(std::move(operation));
     }
     catch (...) { return server_status::io_error; }
@@ -2773,6 +2896,16 @@ server_status header_parser_v2::parse_constructor(
 #ifdef CW_HEADER_V2_SEMANTIC_PROFILE
     if (profile != nullptr) ++profile->constructor_calls;
     header_v2_timed_probe probe(profile != nullptr ? &profile->constructor_ms : nullptr);
+#endif
+#ifdef CW_HEADER_CTOR_PREFIX_CACHE
+    ctor_prefix_cache local_prefix;
+    struct prefix_restore { ctor_prefix_cache*& slot; ctor_prefix_cache* prior;
+        ~prefix_restore() { slot = prior; } } prefix_guard{active_ctor_prefix, active_ctor_prefix};
+    active_ctor_prefix = &local_prefix;
+#endif
+#ifdef CW_HEADER_CTOR_CENSUS
+    struct census_restore { bool& slot; bool prior; ~census_restore() { slot = prior; } } census_guard{in_ctor_census, in_ctor_census};
+    in_ctor_census = true;
 #endif
 
     if (!record_name ||
@@ -2915,6 +3048,13 @@ server_status header_parser_v2::parse_constructor(
     // destinations retain only their latest unresolved source operand.
     const auto append = [&](string_id target,
         const constructor_operation& value) -> server_status {
+#ifdef CW_HEADER_CTOR_CENSUS
+        if (profile) ++profile->ctor_direct;
+        header_v2_detail_probe direct_probe(profile,
+            &header_parser_v2_profile::ctor_direct_apply_calls,
+            &header_parser_v2_profile::ctor_direct_apply_samples,
+            &header_parser_v2_profile::ctor_direct_apply_sample_ms);
+#endif
         const auto i = names.find(members, target);
         if (i < members.size()) {
             return apply_record_operand(i, value, members, construction,
@@ -2994,6 +3134,9 @@ server_status header_parser_v2::parse_constructor(
             value.file = target_file;
             value.source = target_source;
             value.member_initializer = true;
+#ifdef CW_HEADER_CTOR_CENSUS
+            if (profile) ++profile->ctor_initializers;
+#endif
 
             if (!at(close)) {
                 status = parse_construction_operand(value, true);
@@ -3130,6 +3273,9 @@ server_status header_parser_v2::parse_constructor(
         value.source = target_source;
 
         value.body_assignment = true;
+#ifdef CW_HEADER_CTOR_CENSUS
+        if (profile) ++profile->ctor_body;
+#endif
 
         if (path.empty() && at(token_kind::ampersand)) {
             status = consume();
@@ -3176,6 +3322,62 @@ server_status header_parser_v2::parse_constructor(
             if (!succeeded(status)) return status;
             status = expect(token_kind::semicolon, "Expected ';' after constructor string assignment");
             if (!succeeded(status)) return status;
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+            if (profile) profile->batch_string_assignments += 1;
+#endif
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+            if (profile) profile->batch_string_bytes += bytes.size();
+#endif
+#ifdef CW_HEADER_CTOR_STRING_BATCH
+            // The first byte follows the complete original semantic resolver.
+            // Only its successfully resolved prefix is used by following bytes.
+            ctor_string_prefix prepared;
+            if (!bytes.empty()) {
+                nested_operation first;
+                try { first.path = path; first.path.push_back({{}, 0}); }
+                catch (...) { return server_status::io_error; }
+                first.root = target_name;
+                first.value = narrow_character_default(bytes[0]);
+                first.file = target_file;
+                first.source = target_source;
+                status = apply_nested_operation(first, members, names, nested, &prepared);
+                if (!succeeded(status)) return status;
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+                if (profile) profile->batch_batch_assignments += 1;
+#endif
+                // Reuse the same string buffer; preserve ascending byte order.
+                std::string byte_path;
+                try { byte_path = prepared.spelling; }
+                catch (...) { return server_status::io_error; }
+                for (std::size_t index = 1; index < bytes.size(); ++index) {
+                    if (prepared.ready && index < prepared.bound) {
+                        try {
+                            byte_path.resize(prepared.spelling.size());
+                            detail::append_ctor_index(byte_path, static_cast<std::uint64_t>(index));
+                        } catch (...) { return server_status::io_error; }
+                        status = commit_nested_scalar(prepared.leaf, narrow_character_default(bytes[index]),
+                            target_file, target_source, byte_path, nested);
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+                        if (profile) profile->batch_batch_bytes += 1;
+#endif
+                    } else {
+                        // Retain original diagnostics for any non-admitted byte.
+                        nested_operation operation;
+                        try { operation.path = path; operation.path.push_back({{}, index}); }
+                        catch (...) { return server_status::io_error; }
+                        operation.root = target_name;
+                        operation.value = narrow_character_default(bytes[index]);
+                        operation.file = target_file;
+                        operation.source = target_source;
+                        status = append_nested_operation(std::move(operation), members, names, nested);
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+                        if (profile) profile->batch_batch_fallback_bytes += 1;
+#endif
+                    }
+                    if (!succeeded(status)) return status;
+                }
+            }
+#else
             for (std::size_t index = 0; index < bytes.size(); ++index) {
                 nested_operation operation;
                 try {
@@ -3189,6 +3391,7 @@ server_status header_parser_v2::parse_constructor(
                 status = append_nested_operation(std::move(operation), members, names, nested);
                 if (!succeeded(status)) return status;
             }
+#endif
             continue;
         }
 

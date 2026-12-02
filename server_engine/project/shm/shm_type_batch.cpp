@@ -19,7 +19,11 @@
 #include <utility>
 #include <vector>
 
+#include "runtime_plan_profile.hpp"
+#include "constructor_physical_plan.hpp"
+#include "../graph/construction_semantics.hpp"
 namespace cw::server {
+namespace rpp01 = runtime_plan_profile01;
 namespace {
 
 [[nodiscard]] bool host_compatible(
@@ -224,14 +228,14 @@ public:
 
         // Objects drive default Type API discovery and publish all physical
         // Object WHERE values. Semantic identities are resolved only here.
-        auto result = prepare_objects();
+        auto result = rpp01::measured("type_objects", [&]() { return prepare_objects(); });
         if (result != shm_type_batch_result::success) {
             output.reset();
             return result;
         }
 
         // Canonical unconnected<T> may require additional Runtime-only APIs.
-        result = prepare_canonical_roots();
+        result = rpp01::measured("type_canonical_roots", [&]() { return prepare_canonical_roots(); });
         if (result != shm_type_batch_result::success) {
             output.reset();
             return result;
@@ -245,7 +249,7 @@ public:
                     inline_leaf_64) {
 
             result =
-                canonicalize_relative_reference_programs();
+                rpp01::measured("type_relative_programs", [&]() { return canonicalize_relative_reference_programs(); });
 
             if (result !=
                 shm_type_batch_result::success) {
@@ -255,13 +259,13 @@ public:
             }
         }
 
-        result = validate_object_references();
+        result = rpp01::measured("type_validate_refs", [&]() { return validate_object_references(); });
         if (result != shm_type_batch_result::success) {
             output.reset();
             return result;
         }
 
-        result = build_root_groups();
+        result = rpp01::measured("type_root_groups", [&]() { return build_root_groups(); });
         if (result != shm_type_batch_result::success) {
             output.reset();
             return result;
@@ -1085,6 +1089,9 @@ private:
             return shm_type_batch_result::invalid_input;
         }
 
+        // A resolved owner is invariant for the lifetime of this builder.
+        if (ctor_plan.single && project.find_type(owner) != handle)
+            return shm_type_batch_result::invalid_input;
         std::size_t first = 0;
         std::size_t last =
             project.constructor_default_count();
@@ -1122,16 +1129,30 @@ private:
 
             constructor_default entry;
 
-            if (!project.constructor_default_at(
-                    first,
-                    entry)) {
+            if (!(ctor_plan.single
+                    ? project.constructor_default_header_at(first, entry)
+                    : project.constructor_default_at(first, entry))) {
 
                 return shm_type_batch_result::invalid_input;
             }
 
             if (entry.owner != owner) {
+                // The old path validates this terminating record too.
+                if (ctor_plan.single && !project.constructor_default_at(first, entry))
+                    return shm_type_batch_result::invalid_input;
                 break;
             }
+            ctor_plan.record();
+            const auto recipe_key = constructor_physical_plan01::path_key(handle.value(), entry.path.value());
+            constructor_path_recipe cached_path{};
+            shm_offset destination = 0;
+            type_ref target_type{};
+            intrinsic_type storage_type = intrinsic_type::none;
+            if (ctor_plan.paths.probe(recipe_key, cached_path)) {
+                destination = cached_path.destination;
+                target_type = cached_path.target;
+                storage_type = cached_path.storage;
+            } else {
 
             constructor_path_reader path{
                 project.string(
@@ -1139,9 +1160,6 @@ private:
 
             auto record =
                 handle;
-
-            shm_offset destination = 0;
-            type_ref target_type{};
 
             while (!path.remaining.empty()) {
                 std::string_view field;
@@ -1206,6 +1224,17 @@ private:
                     return shm_type_batch_result::invalid_input;
                 }
 
+                const constructor_physical_plan01::member_key member_key{record.value(), field};
+                constructor_member_recipe cached_member{};
+                if (ctor_plan.members.probe(member_key, cached_member)) {
+                    if (destination > root_layout.size || cached_member.delta > root_layout.size - destination)
+                        return shm_type_batch_result::invalid_input;
+                    destination += cached_member.delta;
+                    record = cached_member.owner;
+                    target_type = cached_member.target;
+                    continue;
+                }
+                const auto destination_before = destination;
                 const auto name =
                     project.find_string(
                         field);
@@ -1258,9 +1287,10 @@ private:
 
                 target_type =
                     member.type;
+                ctor_plan.members.remember(member_key, {record, target_type, destination - destination_before});
             }
 
-            auto storage_type = target_type.kind() == type_ref_kind::intrinsic
+            storage_type = target_type.kind() == type_ref_kind::intrinsic
                 ? static_cast<intrinsic_type>(target_type.payload()) : intrinsic_type::none;
             if (target_type.kind() == type_ref_kind::named) {
                 type_entry scalar;
@@ -1276,6 +1306,20 @@ private:
                 return shm_type_batch_result::invalid_input;
             }
 
+            ctor_plan.paths.remember(recipe_key, {destination, target_type, storage_type});
+            }
+            // Match constructor_default_at's semantic acceptance even on a cached path.
+            // Numeric conversion/store validation remains in append_constructor_intrinsic.
+            if (ctor_plan.single) {
+                type_entry scalar;
+                const bool enum_target = target_type.kind() == type_ref_kind::named &&
+                    project.type(project.type_location(target_type), scalar) &&
+                    (scalar.kind == graph_type_kind::enumeration || scalar.kind == graph_type_kind::nominal_scalar);
+                if (!(target_type.kind() == type_ref_kind::intrinsic || enum_target) ||
+                    !construction_compatible(project, target_type, entry.value))
+                    return shm_type_batch_result::invalid_input;
+                ctor_plan.semantic();
+            }
             const auto appended =
                 append_constructor_intrinsic(
                     static_cast<shm_record_offset>(
@@ -3575,6 +3619,17 @@ private:
     std::vector<cache_slot> default_named;
     std::vector<cache_slot> canonical_derived;
     std::vector<cache_slot> default_derived;
+    struct constructor_member_recipe {
+        type_handle owner{};
+        type_ref target{};
+        shm_offset delta = 0;
+    };
+    struct constructor_path_recipe {
+        shm_offset destination = 0;
+        type_ref target{};
+        intrinsic_type storage = intrinsic_type::none;
+    };
+    constructor_physical_plan01::session<constructor_member_recipe, constructor_path_recipe> ctor_plan;
 };
 
 class shm_type_batch_executor final {

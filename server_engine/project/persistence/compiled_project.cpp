@@ -1,3 +1,4 @@
+#include "../publish_production_options.hpp"
 #include "byte_patch.hpp"
 #include "../graph/enum_semantics.hpp"
 #include "compiled_project.hpp"
@@ -12,6 +13,64 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <source_location>
+
+// COMPILED-BIND-LIFETIME-01: diagnostic-only, no cached trust or skipped checks.
+namespace cw_bind_lifetime_profile {
+inline bool enabled() noexcept {
+    static const bool value = []() noexcept {
+#ifdef _MSC_VER
+        char flag[8]{};
+        std::size_t size = 0;
+        return ::cw::server::production_publish::getenv_option_s(&size, flag, sizeof(flag), "CW_BIND_LIFETIME_PROFILE") == 0 && size == 2 && flag[0] == '1';
+#else
+        const char* flag = ::cw::server::production_publish::option("CW_BIND_LIFETIME_PROFILE");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+#endif
+    }();
+    return value;
+}
+inline std::atomic<unsigned long long> sequence{0};
+inline thread_local unsigned long long current = 0;
+struct Scope final {
+    using clock = std::chrono::steady_clock;
+    const char* phase;
+    std::source_location caller;
+    const void* address;
+    std::size_t size;
+    unsigned long long id = 0, parent = 0;
+    clock::time_point start{};
+    Scope(const char* label, std::span<const std::byte> image,
+          std::source_location location = std::source_location::current()) noexcept
+        : phase(label), caller(location), address(image.data()), size(image.size()) {
+        if (!enabled()) return;
+        id = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        parent = current;
+        current = id;
+        start = clock::now();
+    }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+    ~Scope() noexcept {
+        if (!id) return;
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count();
+        current = parent;
+        const char* file = caller.file_name();
+        for (const char* p = file; *p; ++p)
+            if (*p == '/' || *p == '\\') file = p + 1;
+        std::fprintf(stderr, "CW_BIND_PROFILE\t%llu\t%llu\t%s\t%s\t%u\t%p\t%zu\t%lld\n",
+            id, parent, phase, file, static_cast<unsigned>(caller.line()),
+            const_cast<void*>(address), size, static_cast<long long>(ns));
+        std::fflush(stderr);
+    }
+};
+}
+
+#include <utility>
 #include <limits>
 #include <vector>
 
@@ -755,6 +814,7 @@ compiled_project_view::section_bytes(
 }
 
 void compiled_project_view::reset() noexcept {
+    shared_link_index = {};
 
     bytes = {};
 
@@ -775,7 +835,13 @@ void compiled_project_view::reset() noexcept {
 
 
 void compiled_project_view::attach(
-    std::span<const std::byte> image) noexcept {
+    std::span<const std::byte> image, std::source_location caller) noexcept {
+    cw_bind_lifetime_profile::Scope profile_scope("attach", image, caller);
+    shared_link_index = {};
+    if (image.size() >= 12 && read_u32(image.data() + 8) == compiled_project_shared_format_version) {
+        (void)bind(image);
+        return;
+    }
 
     bytes = image;
 
@@ -863,7 +929,8 @@ void compiled_project_view::attach(
 
 compiled_project_image_result
 compiled_project_view::bind(
-    std::span<const std::byte> image) noexcept {
+    std::span<const std::byte> image, std::source_location caller) noexcept {
+    cw_bind_lifetime_profile::Scope profile_scope("bind", image, caller);
 
     reset();
 
@@ -883,7 +950,8 @@ compiled_project_view::bind(
             invalid_image;
     }
 
-    if (read_u32(image.data() + 8) != compiled_project_format_version ||
+    const bool shared = read_u32(image.data() + 8) == compiled_project_shared_format_version;
+    if ((!shared && read_u32(image.data() + 8) != compiled_project_format_version) ||
         read_u32(
             image.data() + 12) !=
             endian_marker ||
@@ -1375,8 +1443,9 @@ compiled_project_view::bind(
             graph_object_construction_slot_mask ||
         link_count >
             links.count ||
-        (link_target_index.count != expected_link_target_index_count &&
+        (!shared && link_target_index.count != expected_link_target_index_count &&
          link_target_index.count != publish_link_index_capacity(links.count)) ||
+        (shared && (type_count != types.count || object_count != objects.count || link_count != links.count)) ||
         object_initialization_target_index.count !=
             expected_initialization_target_index_count ||
         endpoint_path_index.count !=
@@ -1391,6 +1460,32 @@ compiled_project_view::bind(
         return compiled_project_image_result::
             invalid_image;
     }
+
+    if (shared && shared_link_index_experiment::touch_enabled()) {
+        cw_bind_lifetime_profile::Scope touch_scope("shared_touch", image);
+        shared_link_index_experiment::touch_pages({link_target_index.data,
+            static_cast<std::size_t>(link_target_index.count * index_record_size)});
+        shared_link_index_experiment::touch_pages({links.data,
+            static_cast<std::size_t>(links.count * link_record_size)});
+    }
+    shared_link_index_experiment::View shared_view;
+    if (shared && ![&]() noexcept {
+        cw_bind_lifetime_profile::Scope phase_scope("shared_structure", image);
+        return shared_view.bind({link_target_index.data,
+            static_cast<std::size_t>(link_target_index.count * index_record_size)},
+            objects.count, links.count, link_count);
+    }())
+        return compiled_project_image_result::invalid_image;
+    // Structural bind alone does not prove that each instance slot owns
+    // the exact persisted target. Reject before exposing any view state.
+    if (shared && ![&]() noexcept {
+        cw_bind_lifetime_profile::Scope phase_scope("shared_targets", image);
+        return shared_view.validate_targets(
+            {object_identities.data, static_cast<std::size_t>(object_identities.count * 4)},
+            {graph_identity.data, static_cast<std::size_t>(graph_identity.count * graph_identity_record_size)},
+            {links.data, static_cast<std::size_t>(links.count * link_record_size)});
+    }())
+        return compiled_project_image_result::invalid_image;
 
     const auto source_count =
         candidate[section_index(compiled_project_section::source_files)].count;
@@ -1413,6 +1508,7 @@ compiled_project_view::bind(
     }
 
     bytes = image;
+    shared_link_index = shared_view;
 
     string_count_value =
         static_cast<std::size_t>(
@@ -3338,6 +3434,7 @@ bool compiled_project_view::link_raw(
 
 bool compiled_project_view::link_slot_live(
     link_handle handle) const noexcept {
+    if (shared_link_index.data) return shared_link_index.live(handle.value());
 
     link_record value;
 
@@ -3422,6 +3519,22 @@ bool compiled_project_view::link(
             output);
 }
 
+
+bool compiled_project_view::constructor_default_header_at(
+    std::size_t index, constructor_default& output) const noexcept {
+    output = {};
+    const auto& values = section(compiled_project_section::constructor_defaults);
+    if (!valid() || index >= values.count) { return false; }
+    const auto* record = values.data + index * 24;
+    output.owner = identity_from_raw(read_u32(record));
+    output.path = string_id{read_u32(record + 4)};
+    output.value = {read_u32(record + 8), read_u32(record + 12),
+        read_u32(record + 16), static_cast<construction_kind>(read_u32(record + 20))};
+    if (!(output.owner && find_type(output.owner) && output.path &&
+        output.path.value() <= string_count() && valid_construction(output.value) &&
+        output.value.kind <= construction_kind::real)) { return false; }
+    return !string(output.path).empty();
+}
 
 bool compiled_project_view::constructor_default_at(
     std::size_t index, constructor_default& output) const noexcept {
@@ -3652,6 +3765,15 @@ bool compiled_project_view::initialization(
 
 link_handle compiled_project_view::find_link_target(
     object_endpoint target) const noexcept {
+    if (shared_link_index.data) {
+        const auto object = find_object(target.object);
+        if (!object || !target.member) return {};
+        const auto raw = shared_link_index.lookup(object.value() - 1, target.member.value());
+        const auto handle = link_from_raw(raw);
+        link_record record;
+        return handle && shared_link_index.live(raw) && link_raw(handle, record) && record.target == target
+            ? handle : link_handle{};
+    }
 
     if (!target.object ||
         target.object.kind() !=
@@ -3742,6 +3864,15 @@ link_handle compiled_project_view::find_link_target(
 
 link_handle compiled_project_view::find_link_target_lineage(
     object_endpoint target) const noexcept {
+    if (shared_link_index.data) {
+        const auto object = find_object_lineage(target.object);
+        if (!object || !target.member) return {};
+        const auto raw = shared_link_index.lookup(object.value() - 1, target.member.value());
+        const auto handle = link_from_raw(raw);
+        link_record record;
+        return handle && link_raw(handle, record) && record.target == target
+            ? handle : link_handle{};
+    }
 
     if (!target.object ||
         target.object.kind() !=
@@ -3970,7 +4101,8 @@ bool compiled_project_view::assign_file(
 
 
 compiled_project_image_result
-compiled_project_view::verify_contents() const noexcept {
+compiled_project_view::verify_contents(std::source_location caller) const noexcept {
+    cw_bind_lifetime_profile::Scope profile_scope("verify_contents", bytes, caller);
 
     if (!valid()) {
         return compiled_project_image_result::
@@ -5908,8 +6040,9 @@ compiled_project_layout::prepare_counts(
         index_capacity(
             counts.derived_count);
 
-    const auto link_target_index_count = counts.compact_link_index
-        ? publish_link_index_capacity(counts.link_count) : index_capacity(counts.link_count);
+    const auto link_target_index_count = counts.shared_link_index_words
+        ? counts.shared_link_index_words / 2
+        : (counts.compact_link_index ? publish_link_index_capacity(counts.link_count) : index_capacity(counts.link_count));
 
     const auto initialization_target_index_count =
         index_capacity(
@@ -6210,6 +6343,51 @@ prepare_compiled_project_layout(
         source_path_bytes += length;
     }
 
+    std::vector<std::uint32_t> shared_words;
+    bool request_shared = false;
+#ifdef _MSC_VER
+    char shared_flag[8]{};
+    std::size_t shared_flag_length = 0;
+    request_shared = ::cw::server::production_publish::getenv_option_s(&shared_flag_length, shared_flag, sizeof(shared_flag),
+                              "CW_EXPERIMENT_SHARED_LINK_INDEX") == 0 &&
+                      shared_flag_length == 2 && shared_flag[0] == '1';
+#else
+    const auto* shared_flag = ::cw::server::production_publish::option("CW_EXPERIMENT_SHARED_LINK_INDEX");
+    request_shared = shared_flag && shared_flag[0] == '1' && shared_flag[1] == '\0';
+#endif
+    // compact_link_index is the existing non-durable PUBLISH selector.
+    if (compact_link_index && request_shared) {
+        try {
+            const auto objects = G.object_entries();
+            const auto identities_by_object = G.object_identity_entries();
+            const auto links = G.link_entries();
+            if (objects.size() > object_handle::maximum_slot || links.size() > link_handle::maximum_slot ||
+                identities.size() > identity_ref::maximum_slot)
+                return compiled_project_image_result::invalid_state;
+            std::vector<std::uint32_t> owner_by_identity(identities.size() + 1, UINT32_MAX);
+            for (std::size_t o = 0; o < objects.size(); ++o) {
+                const auto id = identities_by_object[o];
+                if (!id || id.kind() != identity_kind::object || id.slot() >= owner_by_identity.size() ||
+                    owner_by_identity[id.slot()] != UINT32_MAX)
+                    return compiled_project_image_result::invalid_state;
+                owner_by_identity[id.slot()] = static_cast<std::uint32_t>(o);
+            }
+            const auto owner = [&](std::uint32_t h) noexcept -> std::uint32_t {
+                const auto target = links[h - 1].target;
+                if (!target.object || target.object.kind() != identity_kind::object || !target.member ||
+                    target.object.slot() >= owner_by_identity.size()) return UINT32_MAX;
+                const auto o = owner_by_identity[target.object.slot()];
+                return o < objects.size() && identities_by_object[o] == target.object ? o : UINT32_MAX;
+            };
+            if (!shared_link_index_experiment::build(static_cast<std::uint32_t>(objects.size()),
+                    static_cast<std::uint32_t>(links.size()), owner,
+                    [&](std::uint32_t h) { return links[h - 1].target.member.value(); },
+                    [&](std::uint32_t o) { return objects[o].type.value(); },
+                    [](std::uint32_t) { return true; }, shared_words))
+                return compiled_project_image_result::invalid_state;
+        } catch (...) { return compiled_project_image_result::failed; }
+    }
+
     const compiled_project_layout::
         preparation_counts counts{
             static_cast<std::uint64_t>(
@@ -6250,9 +6428,27 @@ prepare_compiled_project_layout(
             source_path_bytes,
             G.constructor_defaults.entries().size(),
             compact_link_index,
+            shared_words.size(),
         };
 
-    return compiled_project_layout::prepare_counts(counts, output);
+    const auto result = compiled_project_layout::prepare_counts(counts, output);
+    if (result != compiled_project_image_result::success) return result;
+    // V33 is eligible only for non-durable PUBLISH. The existing shared build
+    // and its failure handling above are unchanged. Compare full layouts,
+    // including alignment; on ties retain the original compact V32.
+    if (!shared_words.empty()) {
+        auto compact_counts = counts;
+        compact_counts.shared_link_index_words = 0;
+        compiled_project_layout compact_layout;
+        const auto compact_result = compiled_project_layout::prepare_counts(compact_counts, compact_layout);
+        if (compact_result != compiled_project_image_result::success) return compact_result;
+        if (compact_layout.size() <= output.size()) {
+            output = std::move(compact_layout);
+        } else {
+            output.shared_link_index_words = std::move(shared_words);
+        }
+    }
+    return result;
 }
 
 compiled_project_image_result
@@ -6263,7 +6459,9 @@ encode_compiled_project_image(const string_table &strings,
                               const file_context &files,
                               const source_map &sources,
                               const compiled_project_layout &prepared_layout,
-                              std::span<std::byte> output) noexcept {
+                              std::span<std::byte> output,
+                              compiled_project_view* validated) noexcept {
+    if (validated) validated->reset();
 
     if (prepared_layout.size() < first_section_offset || output.size() != prepared_layout.size()) {
 
@@ -6356,7 +6554,8 @@ encode_compiled_project_image(const string_table &strings,
         compiled_project_section::
             derived_index);
 
-    clear_section(
+    const bool shared = !prepared_layout.shared_link_index_words.empty();
+    if (!shared) clear_section(
         compiled_project_section::
             link_target_index);
 
@@ -7720,8 +7919,13 @@ encode_compiled_project_image(const string_table &strings,
         const auto links =
             G.link_entries();
 
-        const auto mask =
-            link_target_index_count - 1;
+        if (shared) {
+            const auto& words = prepared_layout.shared_link_index_words;
+            if (words.size() != link_target_index_count * 2)
+                return compiled_project_image_result::invalid_state;
+            std::memcpy(index_out, words.data(), words.size() * sizeof(std::uint32_t));
+        }
+        const auto mask = link_target_index_count - 1;
 
         for (std::size_t index = 0;
              index <
@@ -7752,6 +7956,7 @@ encode_compiled_project_image(const string_table &strings,
                 record + 12,
                 value.target.member.value());
 
+            if (shared) continue;
             const auto hash =
                 link_target_hash(
                     value.target);
@@ -7947,7 +8152,7 @@ encode_compiled_project_image(const string_table &strings,
         image_magic.data(),
         image_magic.size());
 
-    write_u32(base + 8, compiled_project_format_version);
+    write_u32(base + 8, shared ? compiled_project_shared_format_version : compiled_project_format_version);
 
     write_u32(
         base + 12,
@@ -8078,6 +8283,7 @@ encode_compiled_project_image(const string_table &strings,
         return bound;
     }
 
+    if (validated) *validated = validation;
     return compiled_project_image_result::
         success;
 }

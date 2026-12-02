@@ -18,7 +18,11 @@
 #include <type_traits>
 #include <utility>
 
+#include "runtime_plan_profile.hpp"
+#include "link_plan_batch.hpp"
+#include "link_parallel_batch.hpp"
 namespace cw::server {
+namespace rpp01 = runtime_plan_profile01;
 
 class shm_runtime_v2_link_builder final {
 public:
@@ -285,6 +289,12 @@ private:
     std::array<root_cache_entry, 16> root_cache{};
     std::array<recipe_cache_entry, 1024> recipe_cache{};
     std::span<recipe_cache_entry> link_recipes;
+    std::span<root_cache_entry> batch_root_view;
+    std::span<recipe_cache_entry> batch_path_view;
+    runtime_link_batch01::census* batch_stats = nullptr;
+    std::span<const root_cache_entry> parallel_roots;
+    std::span<shm_runtime_v2_compact_link> parallel_packed;
+    std::size_t parallel_begin = 0;
 
     [[nodiscard]] bool stage_endpoint(
         const shm_runtime_v2::endpoint_program& input,
@@ -327,6 +337,12 @@ private:
 
     [[nodiscard]] bool store_staged_link(const shm_runtime_v2::link_plan& input,
                                          std::size_t index) {
+        if (!parallel_packed.empty()) {
+            if (index < parallel_begin || index-parallel_begin >= parallel_packed.size()) return false;
+            shm_runtime_v2_physical_link physical{};
+            return stage_link(input,physical) &&
+                pack_shm_runtime_v2_link(physical,parallel_packed[index-parallel_begin]);
+        }
         if (!output.staged_packed_links)
             return stage_link(input, output.staged_links[index]);
         shm_runtime_v2_physical_link physical{};
@@ -367,42 +383,10 @@ private:
             success;
     }
 
-    [[nodiscard]] shm_runtime_v2_result
-    build_links_phase() {
-
-        std::vector<recipe_cache_entry> recipes;
-        try { recipes.resize(262144); }
-        catch (...) { return shm_runtime_v2_result::failed; }
-        struct reset_link_recipes final {
-            std::span<recipe_cache_entry>& view;
-            ~reset_link_recipes() { view = {}; }
-        } reset{link_recipes};
-        link_recipes = recipes;
-        const bool staged = stage_publish_links;
-        output.staged_physical_links = staged;
-        output.staged_packed_links = stage_publish_links &&
-            can_pack_stage(layout.size(), project.link_count());
-        if (output.staged_packed_links) output.packed_links.resize(project.link_count());
-        else if (staged) output.staged_links.resize(project.link_count());
-        else output.links.resize(project.link_count());
-
-        using profile_clock =
-            std::chrono::steady_clock;
-
-        if (telemetry != nullptr) {
-            telemetry->link_slots =
-                static_cast<std::uint64_t>(
-                    project.link_count());
-        }
-
-        const auto links_started =
-            telemetry != nullptr
-            ? profile_clock::now()
-            : profile_clock::time_point{};
-
+    [[nodiscard]] shm_runtime_v2_result build_link_range(
+        std::size_t begin, std::size_t end, bool staged, bool dense) {
         shm_runtime_v2::link_plan scratch{};
-        const bool dense = project.live_link_count() == project.link_count();
-        for (std::size_t index = 0; index < project.link_count(); ++index) {
+        for (std::size_t index = begin; index < end; ++index) {
             link_record link;
             if (dense) {
                 const auto handle = project.link_from_raw(static_cast<std::uint32_t>(index + 1));
@@ -455,6 +439,223 @@ private:
                 return shm_runtime_v2_result::invalid_input;
             ++output.live_link_count_value;
         }
+        return shm_runtime_v2_result::success;
+    }
+
+    [[nodiscard]] shm_runtime_v2_result build_links_parallel(
+        std::size_t workers, rpp01::scope& link_allocate) {
+        using result = shm_runtime_v2_result;
+        using clock = std::chrono::steady_clock;
+        namespace parallel = runtime_link_parallel02;
+        const auto total = project.link_count();
+        const auto start = clock::now();
+        // One immutable WHO binding table. Populate using the same checked
+        // lookup as compile_endpoint; leave an invalid entry empty and allow
+        // the worker's existing exact lookup to diagnose it if referenced.
+        std::vector<root_cache_entry> roots(runtime_link_batch01::checked_slots(
+            project.identity_count()+1, 1, sizeof(root_cache_entry)));
+        for (std::size_t i = 0; i < project.object_slot_count(); ++i) {
+            const auto handle = project.object_at(i);
+            if (!handle) continue;
+            const auto who = project.identity(handle);
+            if (!who || who.kind() != identity_kind::object || who.slot() >= roots.size()) continue;
+            const auto checked = project.find_object(who);
+            object_entry value;
+            shm_offset offset = 0;
+            if (checked == handle && project.object(checked, value) && layout.object_offset(checked, offset))
+                roots[who.slot()] = {who, value, offset};
+        }
+        const auto roots_done = clock::now();
+        output.staged_physical_links = true;
+        output.staged_packed_links = true;
+        output.packed_links.resize(total);
+        struct shard {
+            shm_runtime_v2 runtime;
+            result status = result::failed;
+            std::size_t begin = 0, end = 0;
+            std::uint64_t wall_ns = 0;
+        };
+        std::vector<shard> shards(workers);
+        for (std::size_t i=0; i<workers; ++i) {
+            const auto bounds=parallel::range(total,workers,i);
+            shards[i].begin=bounds.first; shards[i].end=bounds.second;
+        }
+        struct job {
+            shm_runtime_v2_link_builder& parent;
+            std::span<const root_cache_entry> roots;
+            std::span<shard> shards;
+            std::size_t slots;
+        } context{*this, roots, shards, parallel::recipe_slots(workers)};
+        const auto run = [](void* raw, std::size_t lane) noexcept {
+            auto& j = *static_cast<job*>(raw);
+            if (lane >= j.shards.size()) return;
+            auto& s=j.shards[lane];
+            const auto began=clock::now();
+            try {
+                std::vector<recipe_cache_entry> recipes(j.slots);
+                shm_runtime_v2_link_builder builder{j.parent.project,j.parent.abi,
+                    j.parent.layout,s.runtime,nullptr,true};
+                builder.link_recipes=recipes;
+                builder.parallel_roots=j.roots;
+                builder.parallel_begin=s.begin;
+                builder.parallel_packed=std::span<shm_runtime_v2_compact_link>(j.parent.output.packed_links)
+                    .subspan(s.begin,s.end-s.begin);
+                s.runtime.staged_physical_links=true;
+                s.runtime.staged_packed_links=true;
+                s.status=builder.build_link_range(s.begin,s.end,true,true);
+            } catch (...) { s.status=result::failed; }
+            s.wall_ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-began).count());
+        };
+        link_allocate.finish();
+        rpp01::scope loop("links_loop");
+        const auto loop_start=clock::now();
+        execution_lanes lanes;
+        if (!succeeded(lanes.start(workers)) || !succeeded(lanes.run(workers,run,&context)))
+            return result::failed;
+        const auto joined=clock::now();
+        std::size_t program_count=0, word_count=0, live_count=0;
+        for (const auto& s:shards) {
+            if (s.status!=result::success) return s.status;
+            if (s.runtime.live_link_count_value!=s.end-s.begin) return result::invalid_input;
+            if (s.runtime.staged_programs.size()>parallel::payload_mask-program_count ||
+                s.runtime.endpoint_dereferences.size()>UINT32_MAX-word_count)
+                return result::overflow;
+            program_count+=s.runtime.staged_programs.size();
+            word_count+=s.runtime.endpoint_dereferences.size();
+            live_count+=s.runtime.live_link_count_value;
+        }
+        if (live_count!=total) return result::invalid_input;
+        output.staged_programs.reserve(program_count);
+        output.endpoint_dereferences.reserve(word_count);
+        // Workers already wrote packed links into their final WHERE slots.
+        // Only dynamic endpoint IDs and dereference begins need rebasing.
+        for (auto& s:shards) {
+            const auto pp=output.staged_programs.size();
+            const auto wp=output.endpoint_dereferences.size();
+            const auto pc=s.runtime.staged_programs.size();
+            const auto wc=s.runtime.endpoint_dereferences.size();
+            if (pc && pp) {
+                for (auto i=s.begin;i<s.end;++i) {
+                    auto& packed=output.packed_links[i];
+                    if (!parallel::rebase_word(packed.source,pc,pp) ||
+                        !parallel::rebase_word(packed.target,pc,pp)) return result::overflow;
+                }
+            }
+            for (auto& program:s.runtime.staged_programs) {
+                if (!parallel::rebase_program(program,wc,wp)) return result::invalid_input;
+                output.staged_programs.push_back(program);
+            }
+            output.endpoint_dereferences.insert(output.endpoint_dereferences.end(),
+                s.runtime.endpoint_dereferences.begin(),s.runtime.endpoint_dereferences.end());
+        }
+        const auto merged=clock::now();
+        output.live_link_count_value=live_count;
+        output.link_dereference_count_value=word_count;
+        const auto ns=[](auto a,auto b) noexcept {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count());
+        };
+        loop.finish();
+        if (telemetry) {
+            telemetry->link_slots=total;
+            telemetry->live_links=live_count;
+            telemetry->links_ns=ns(loop_start,merged);
+            telemetry->link_dereferences=word_count;
+        }
+        if (rpp01::enabled()) {
+        using U=unsigned long long;
+        std::fprintf(stderr,"CW_LINK_PARALLEL workers=%llu links=%llu roots=%llu root_entry=%llu recipe_slots=%llu recipe_entry=%llu cache_bytes=%llu programs=%llu words=%llu root_ns=%llu dispatch_ns=%llu merge_ns=%llu\n",
+            U(workers),U(total),U(roots.size()),U(sizeof(root_cache_entry)),U(context.slots),U(sizeof(recipe_cache_entry)),
+            U(roots.size()*sizeof(root_cache_entry)+workers*context.slots*sizeof(recipe_cache_entry)),
+            U(program_count),U(word_count),U(ns(start,roots_done)),U(ns(loop_start,joined)),U(ns(joined,merged)));
+        for (std::size_t i=0;i<shards.size();++i) {
+            const auto& s=shards[i];
+            std::fprintf(stderr,"CW_LINK_RANGE lane=%llu begin=%llu end=%llu live=%llu programs=%llu words=%llu wall_ns=%llu\n",
+                U(i),U(s.begin),U(s.end),U(s.runtime.live_link_count_value),U(s.runtime.staged_programs.size()),U(s.runtime.endpoint_dereferences.size()),U(s.wall_ns));
+        }
+        } // runtime plan diagnostics
+        return result::success;
+    }
+
+    [[nodiscard]] shm_runtime_v2_result
+    build_links_phase() {
+        rpp01::scope link_total("links_total");
+        rpp01::scope link_allocate("links_allocate");
+        if (stage_publish_links) {
+            const bool w2=rpp01::flag("CW_LINK_PARALLEL_2");
+            const bool w4=rpp01::flag("CW_LINK_PARALLEL_4");
+            const bool w8=rpp01::flag("CW_LINK_PARALLEL_8");
+            if (int(w2)+int(w4)+int(w8)>1) return shm_runtime_v2_result::invalid_input;
+            const std::size_t workers=w8?8u:w4?4u:w2?2u:1u;
+            if (workers>1) {
+                // Experimental dense compact PUBLISH only. Never silently
+                // report a serial fallback as successful parallel timing.
+                if (project.link_count()<workers || project.live_link_count()!=project.link_count() ||
+                    !can_pack_stage(layout.size(),project.link_count()) ||
+                    rpp01::flag("CW_LINK_BATCH_CENSUS") || execution_lane_capacity()<workers) {
+                    std::fprintf(stderr,"CW_LINK_PARALLEL_UNSUPPORTED\n");
+                    return shm_runtime_v2_result::invalid_input;
+                }
+                return build_links_parallel(workers,link_allocate);
+            }
+        }
+
+        std::vector<recipe_cache_entry> recipes;
+        std::vector<root_cache_entry> indexed_roots;
+        std::vector<recipe_cache_entry> indexed_paths;
+        runtime_link_batch01::census census;
+        const bool batch_roots = stage_publish_links && rpp01::flag("CW_LINK_BATCH_ROOTS");
+        const bool batch_paths = stage_publish_links && rpp01::flag("CW_LINK_BATCH_PATHS");
+        const bool batch_census = stage_publish_links && rpp01::flag("CW_LINK_BATCH_CENSUS");
+        try {
+            recipes.resize(262144);
+            if (batch_roots)
+                indexed_roots.resize(runtime_link_batch01::checked_slots(project.identity_count()+1, 1, sizeof(root_cache_entry)));
+            if (batch_paths)
+                indexed_paths.resize(runtime_link_batch01::checked_slots(project.endpoint_path_count(), 2, sizeof(recipe_cache_entry)));
+        }
+        catch (...) { return shm_runtime_v2_result::failed; }
+        struct reset_link_recipes final {
+            std::span<recipe_cache_entry>& view;
+            std::span<root_cache_entry>& roots;
+            std::span<recipe_cache_entry>& paths;
+            runtime_link_batch01::census*& stats;
+            ~reset_link_recipes() { view = {}; roots = {}; paths = {}; stats = nullptr; }
+        } reset{link_recipes, batch_root_view, batch_path_view, batch_stats};
+        link_recipes = recipes;
+        batch_root_view = indexed_roots;
+        batch_path_view = indexed_paths;
+        batch_stats = batch_census ? &census : nullptr;
+        if (stage_publish_links && rpp01::enabled())
+            runtime_link_batch01::config(indexed_roots.size(), indexed_paths.size(), recipes.size(), sizeof(root_cache_entry), sizeof(recipe_cache_entry), batch_census);
+        const bool staged = stage_publish_links;
+        output.staged_physical_links = staged;
+        output.staged_packed_links = stage_publish_links &&
+            can_pack_stage(layout.size(), project.link_count());
+        if (output.staged_packed_links) output.packed_links.resize(project.link_count());
+        else if (staged) output.staged_links.resize(project.link_count());
+        else output.links.resize(project.link_count());
+
+        using profile_clock =
+            std::chrono::steady_clock;
+
+        if (telemetry != nullptr) {
+            telemetry->link_slots =
+                static_cast<std::uint64_t>(
+                    project.link_count());
+        }
+
+        const auto links_started =
+            telemetry != nullptr
+            ? profile_clock::now()
+            : profile_clock::time_point{};
+
+        link_allocate.finish();
+        rpp01::scope link_loop("links_loop");
+        const auto built=build_link_range(0,project.link_count(),staged,
+            project.live_link_count()==project.link_count());
+        if (built!=shm_runtime_v2_result::success) return built;
+        link_loop.finish();
+        if (batch_stats) batch_stats->report();
 
         if (telemetry != nullptr) {
             telemetry->links_ns =
@@ -493,6 +694,7 @@ private:
 
     [[nodiscard]] shm_runtime_v2_result
     build_initializations_phase() {
+        rpp01::scope init_total("initializations_total");
 
         output.initializations.reserve(
             project.initialization_count());
@@ -941,8 +1143,14 @@ private:
                 invalid_input;
         }
 
-        auto& root = root_cache[endpoint.object.value() & (root_cache.size() - 1)];
-        if (root.id != endpoint.object) {
+        auto& root = runtime_link_batch01::root_at(batch_root_view, root_cache, endpoint.object.value(), endpoint.object.slot());
+        const root_cache_entry* shared_root=nullptr;
+        if (endpoint.object.slot()<parallel_roots.size()) {
+            const auto& candidate=parallel_roots[endpoint.object.slot()];
+            if (candidate.id==endpoint.object) shared_root=&candidate;
+        }
+        const bool root_hit = shared_root || root.id == endpoint.object;
+        if (!root_hit) {
             const auto object = project.find_object(endpoint.object);
             object_entry value;
             shm_offset offset = 0;
@@ -950,16 +1158,18 @@ private:
                 return shm_runtime_v2_result::invalid_input;
             root = {endpoint.object, value, offset};
         }
-        const auto object_value = root.value;
-        const auto object_offset = root.offset;
-        const auto key = (std::uint64_t{object_value.type.value()} * 0x9e3779b185ebca87ull) ^
-            (std::uint64_t{endpoint.member.value()} * 0xc2b2ae3d27d4eb4full) ^ std::uint64_t{pointer_target};
-        const auto hash = key ^ (key >> 32);
-        auto& recipe = !link_recipes.empty()
-            ? link_recipes[hash & (link_recipes.size() - 1)]
-            : recipe_cache[hash & (recipe_cache.size() - 1)];
-        if (recipe.root_type == object_value.type && recipe.member == endpoint.member &&
-            recipe.pointer_target == pointer_target) {
+        const auto& binding=shared_root ? *shared_root : root;
+        const auto object_value = binding.value;
+        const auto object_offset = binding.offset;
+        auto& recipe = runtime_link_batch01::recipe_at(batch_path_view, link_recipes, recipe_cache,
+            object_value.type.value(), endpoint.member.value(), endpoint.member.path().value(), pointer_target);
+        const bool recipe_hit = recipe.root_type == object_value.type && recipe.member == endpoint.member &&
+            recipe.pointer_target == pointer_target;
+        if (batch_stats)
+            batch_stats->observe(endpoint.object.value(), object_value.type.value(), endpoint.member.value(),
+                endpoint.member.is_path(), pointer_target, root_hit, recipe_hit,
+                static_cast<bool>(recipe.root_type), recipe.program.dereference_count);
+        if (recipe_hit) {
             program = recipe.program;
             program.root = object_offset;
             if (program.dereference_count) {
@@ -2092,7 +2302,7 @@ shm_runtime_v2_result prepare_shm_runtime_v2_physical_plan(
     }
 
     try {
-        if (execution_lane_capacity() >= 2) {
+        if (!rpp01::inner_serial() && execution_lane_capacity() >= 2) {
             runtime_plan_parallel_job job{
                 project,
                 abi,
@@ -2106,16 +2316,17 @@ shm_runtime_v2_result prepare_shm_runtime_v2_physical_plan(
             execution_lanes lanes;
 
             const auto started =
-                lanes.start(2);
+                rpp01::measured("inner_start", [&]() { return lanes.start(2); });
 
             if (succeeded(started)) {
                 const auto ran =
-                    lanes.run(
+                    rpp01::measured("inner_dispatch", [&]() { return lanes.run(
                         2,
                         runtime_plan_parallel_job::run,
-                        &job);
+                        &job); });
 
                 if (succeeded(ran)) {
+                    rpp01::lanes("inner", 2);
                     if (job.results[0] !=
                         shm_runtime_v2_result::
                             success) {
@@ -2133,14 +2344,14 @@ shm_runtime_v2_result prepare_shm_runtime_v2_physical_plan(
                     }
 
                     const auto merged =
-                        shm_runtime_v2_link_builder::
+                        rpp01::measured("inner_merge", [&]() { return shm_runtime_v2_link_builder::
                             merge_parallel(
                                 std::move(
                                     job.links),
                                 std::move(
                                     job.initializations),
                                 runtime,
-                                telemetry);
+                                telemetry); });
 
                     if (merged !=
                         shm_runtime_v2_result::
@@ -2156,6 +2367,7 @@ shm_runtime_v2_result prepare_shm_runtime_v2_physical_plan(
 
         // Execution-lane creation/dispatch is an optimization boundary.
         // Preserve the exact sequential producer as the correctness fallback.
+        rpp01::lanes("inner", 1);
         shm_runtime_v2_link_builder builder{
             project,
             abi,

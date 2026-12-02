@@ -39,7 +39,9 @@
 #include <utility>
 #include <vector>
 
+#include "shm/runtime_plan_profile.hpp"
 namespace cw::server {
+namespace rpp01 = runtime_plan_profile01;
 namespace {
 
 [[nodiscard]] server_status emit_source_failure(
@@ -245,6 +247,7 @@ struct physical_plan_job final {
         using clock_type = std::chrono::steady_clock;
         const auto tasks = job.flush_mapping != nullptr ? std::size_t{3} : std::size_t{2};
         for (auto task = lane; task < tasks; task += job.active_lanes) {
+            rpp01::scope profile_task(task == 0 ? "outer_type" : task == 1 ? "outer_runtime" : "outer_flush");
             const auto started = job.telemetry != nullptr
                 ? clock_type::now() : clock_type::time_point{};
             if (task == 0) {
@@ -396,6 +399,10 @@ persist_compiled(
 
     first_touch_compiled_image(mapping.bytes());
     checkpoint(&full_construction_telemetry::compiled_map_ns);
+    compiled_project_view compiled;
+    // Only non-durable PUBLISH may consume the encoder's just-validated view.
+    // Same writable mapping, no mutation between encode and this consumer.
+    const bool reuse_validated = !durable && shared_link_index_experiment::reuse_enabled();
     const auto encoded =
         encode_compiled_project_image(
             context.strings,
@@ -405,7 +412,7 @@ persist_compiled(
             context.files,
             context.sources,
             layout,
-            mapping.bytes());
+            mapping.bytes(), reuse_validated ? &compiled : nullptr);
 
     if (encoded !=
         compiled_project_image_result::success) {
@@ -419,10 +426,8 @@ persist_compiled(
     }
 
     checkpoint(&full_construction_telemetry::compiled_encode_ns);
-    compiled_project_view compiled;
-
-    if (compiled.bind(mapping.bytes()) !=
-        compiled_project_image_result::success) {
+    if (reuse_validated ? !compiled.valid() :
+        compiled.bind(mapping.bytes()) != compiled_project_image_result::success) {
         return persistence_invalid(
             full_persistence_stage::validate);
     }
@@ -454,9 +459,11 @@ persist_compiled(
         plan_job.flush_mapping = &mapping;
     plan_job.active_lanes = (std::min)(
         plan_job.flush_mapping != nullptr ? std::size_t{3} : std::size_t{2}, lane_capacity);
+    if (!durable && rpp01::outer_serial()) plan_job.active_lanes = 1;
+    rpp01::lanes("outer", plan_job.active_lanes);
     if (plan_job.active_lanes == 0 ||
-        !succeeded(plan_workers.start(plan_job.active_lanes)) ||
-        !succeeded(plan_workers.run(plan_job.active_lanes, physical_plan_job::run, &plan_job))) {
+        !succeeded(rpp01::measured("outer_start", [&]() { return plan_workers.start(plan_job.active_lanes); })) ||
+        !succeeded(rpp01::measured("outer_dispatch", [&]() { return plan_workers.run(plan_job.active_lanes, physical_plan_job::run, &plan_job); }))) {
         return persistence_io_failure(full_persistence_stage::prepare);
     }
     if (plan_job.flush_mapping != nullptr &&
@@ -1630,8 +1637,8 @@ server_status construct_full_project(
         ? clock_type::now() : clock_type::time_point{};
     read_only_file_mapping resident_mapping;
 
-    if (resident_mapping.open(
-            layout.compiled) !=
+    if (rpp01::measured("resident_compiled_open", [&]() { return resident_mapping.open(
+            layout.compiled); }) !=
         read_only_file_mapping_result::success) {
 
         diagnostics.emit(
@@ -1648,8 +1655,8 @@ server_status construct_full_project(
 
     compiled_project_view resident_compiled;
 
-    if (resident_compiled.bind(
-            resident_mapping.bytes()) !=
+    if (rpp01::measured("resident_compiled_bind", [&]() { return resident_compiled.bind(
+            resident_mapping.bytes()); }) !=
         compiled_project_image_result::success) {
 
         diagnostics.emit(
@@ -1667,8 +1674,8 @@ server_status construct_full_project(
 
     read_only_file_mapping resident_runtime_mapping;
 
-    if (resident_runtime_mapping.open(
-            layout.runtime) !=
+    if (rpp01::measured("resident_runtime_open", [&]() { return resident_runtime_mapping.open(
+            layout.runtime); }) !=
         read_only_file_mapping_result::success) {
 
         diagnostics.emit(
@@ -1685,8 +1692,8 @@ server_status construct_full_project(
 
     runtime_project_view resident_runtime;
 
-    if (resident_runtime.bind(
-            resident_runtime_mapping.bytes()) !=
+    if (rpp01::measured("resident_runtime_bind", [&]() { return resident_runtime.bind(
+            resident_runtime_mapping.bytes()); }) !=
         runtime_project_image_result::success) {
 
         diagnostics.emit(
@@ -1701,7 +1708,7 @@ server_status construct_full_project(
         return server_status::project_artifact_invalid;
     }
 
-    const auto resident_result = create_resident_project(
+    const auto resident_result = rpp01::measured("resident_create", [&]() { return create_resident_project(
         project_path,
         settings,
         operation,
@@ -1710,7 +1717,7 @@ server_status construct_full_project(
         resident_compiled,
         std::move(resident_runtime_mapping),
         resident_runtime,
-        output);
+        output); });
     if (telemetry != nullptr) { telemetry->resident_ns = elapsed_ns(resident_started); }
     // Include remaining local destruction even when context was released early.
     if (telemetry) release_started = clock_type::now();

@@ -66,6 +66,11 @@ public:
     explicit source_endpoint_resolver(const graph& value,
         std::uint64_t* lookups = nullptr) noexcept : G(value), lookup_count(lookups) {}
 
+    void set_experiment_type_memo(bool on, bool audit) noexcept { experiment_type_memo=on; experiment_audit=audit; }
+    [[nodiscard]] std::uint64_t experiment_requests() const noexcept { return experiment_calls; }
+    [[nodiscard]] std::uint64_t experiment_hits_count() const noexcept { return experiment_hits; }
+    [[nodiscard]] std::size_t experiment_bytes() const noexcept { return prepared_records.capacity()*sizeof(prepared_record); }
+
     [[nodiscard]] server_status begin_endpoint(identity_ref who,
         source_typed_endpoint& output, failure& error) const noexcept {
         output.reset();
@@ -253,13 +258,15 @@ public:
         counts.record_derived += type.kind() == type_ref_kind::derived;
         counts.observe(counts.input_types, type.value());
 #endif
-#if defined(CW_SOURCE_TYPE_PREPARE_AB) || defined(CW_SOURCE_TYPE_PREPARE_V2)
+#if 1 // experiment: existing positive record preparation, per resolver
         if (preparation_enabled()) {
+            if (experiment_audit) ++experiment_calls;
             if (type && !prepared_records.empty()) {
                 const auto& entry = prepared_records[preparation_slot(type)];
                 if (entry.input == type && entry.record) {
                     record = entry.record;
                     dereference = entry.dereference;
+                    if (experiment_audit) ++experiment_hits;
 #ifdef CW_SOURCE_TYPE_PREPARE_AUDIT
                     ++counts.preparation_hits;
                     ++counts.record_found;
@@ -285,7 +292,7 @@ public:
         counts.record_found += found;
         counts.record_dereference += dereference;
 #endif
-#if defined(CW_SOURCE_TYPE_PREPARE_AB) || defined(CW_SOURCE_TYPE_PREPARE_V2)
+#if 1 // experiment: existing positive record preparation, per resolver
         // Cache only successful catalog reads. A later Graph append can make a
         // previously missing identity valid; negative results must not survive it.
         if (found && preparation_enabled())
@@ -321,12 +328,14 @@ public:
         return server_status::success;
     }
 private:
-#if defined(CW_SOURCE_TYPE_PREPARE_AB) || defined(CW_SOURCE_TYPE_PREPARE_V2)
-    [[nodiscard]] static bool preparation_enabled() noexcept {
+#if 1 // experiment: existing positive record preparation, per resolver
+    [[nodiscard]] bool preparation_enabled() const noexcept {
 #ifdef CW_SOURCE_TYPE_PREPARE_AB
         return detail::source_type_prepare_cache;
-#else
+#elif defined(CW_SOURCE_TYPE_PREPARE_V2)
         return true;
+#else
+        return experiment_type_memo;
 #endif
     }
     struct prepared_record final {
@@ -353,6 +362,8 @@ private:
         prepared_records[preparation_slot(type)] = {type, record, dereference};
     }
     // Resolver-local, positive-only. Source cannot redefine Header record types.
+    bool experiment_type_memo=false, experiment_audit=false;
+    mutable std::uint64_t experiment_calls=0, experiment_hits=0;
     mutable std::vector<prepared_record> prepared_records;
     mutable bool preparation_allocation_attempted = false;
 #endif

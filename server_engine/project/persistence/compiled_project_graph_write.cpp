@@ -1184,6 +1184,9 @@ compiled_project_image_result
 apply_compiled_project_graph_fixed_writes(
     const graph_delta& G,
     std::span<std::byte> image) noexcept {
+    if (image.size() >= 12 && image[8] == std::byte{33} &&
+        image[9] == std::byte{0} && image[10] == std::byte{0} && image[11] == std::byte{0})
+        return compiled_project_image_result::invalid_state;
 
     compiled_project_view validation;
 

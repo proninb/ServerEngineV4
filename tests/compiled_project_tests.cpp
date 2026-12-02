@@ -423,8 +423,15 @@ void test_publish_compact_link_layout(test_state& tests) {
     }
     (void)f.sources.finalize(f.files.size(), f.identities, f.G);
     compiled_project_layout standard_size, dense_size;
-    if (!tests.expect(prepare_compiled_project_layout(f.strings, f.identities, f.G, f.assigns, f.files, f.sources, standard_size) == compiled_project_image_result::success &&
-        prepare_compiled_project_layout(f.strings, f.identities, f.G, f.assigns, f.files, f.sources, dense_size, true) == compiled_project_image_result::success &&
+    const auto standard_result = prepare_compiled_project_layout(f.strings, f.identities, f.G, f.assigns, f.files, f.sources, standard_size);
+    const auto dense_result = prepare_compiled_project_layout(f.strings, f.identities, f.G, f.assigns, f.files, f.sources, dense_size, true);
+    if (standard_result != compiled_project_image_result::success || dense_result != compiled_project_image_result::success || dense_size.size() >= standard_size.size()) {
+        std::cerr << "Compact layout diagnostic: standard_result=" << static_cast<int>(standard_result)
+                  << " dense_result=" << static_cast<int>(dense_result)
+                  << " standard_bytes=" << standard_size.size() << " dense_bytes=" << dense_size.size() << '\n';
+    }
+    if (!tests.expect(standard_result == compiled_project_image_result::success &&
+        dense_result == compiled_project_image_result::success &&
         dense_size.size() < standard_size.size(), "PUBLISH optionally compacts its link target index")) return;
     std::vector<std::byte> image(dense_size.size());
     compiled_project_view view;
@@ -504,6 +511,87 @@ void test_publish_compact_link_layout(test_state& tests) {
         "compact records preserve both endpoint programs and reference-source flags");
     original.source_program = 0; original.source = std::uint64_t{1} << 30;
     tests.expect(!pack_shm_runtime_v2_link(original, packed), "never truncate a wide SHM offset into compact bits");
+}
+
+
+// Same WHO/WHERE graph in durable V32 and adaptive PUBLISH V33. At 769
+// one-link targets compact capacity is 2048 slots; shared patterns are smaller.
+void test_publish_adaptive_shared_v33(test_state& tests) {
+    compiled_fixture f;
+    const auto identity = [&](const std::string& text) {
+        string_id name; (void)f.strings.intern(text, name);
+        identity_ref id; (void)f.identities.resolve(f.identities.root(), name, identity_kind::object, id); return id;
+    };
+    const auto integer = f.G.intrinsic(intrinsic_type::signed_int);
+    type_ref reference; (void)f.G.derive(integer, derived_type_kind::lvalue_reference, 0, reference);
+    const auto source_id = identity("shared_source"); object_handle source;
+    (void)f.G.add_object(source_id, integer, source);
+    endpoint_path_handle value_path, ref_path;
+    (void)f.G.intern_endpoint_path(integer, {}, value_path);
+    (void)f.G.intern_endpoint_path(reference, {}, ref_path);
+    std::vector<identity_ref> targets;
+    std::vector<link_handle> handles;
+    for (unsigned i = 0; i < 769; ++i) {
+        const auto id = identity("shared_target_" + std::to_string(i)); targets.push_back(id);
+        object_handle target; link_handle link;
+        (void)f.G.add_object(id, reference, target);
+        if (!tests.expect(succeeded(f.G.add_link({source_id, endpoint_ref::from_path(value_path)},
+            {id, endpoint_ref::from_path(ref_path)}, link)), "V33 prepare shared endpoints")) return;
+        handles.push_back(link);
+    }
+    (void)f.sources.finalize(f.files.size(), f.identities, f.G);
+    compiled_project_layout standard, shared;
+    const auto sr = prepare_compiled_project_layout(f.strings, f.identities, f.G, f.assigns, f.files, f.sources, standard);
+    const auto dr = prepare_compiled_project_layout(f.strings, f.identities, f.G, f.assigns, f.files, f.sources, shared, true);
+    if (!tests.expect(sr == compiled_project_image_result::success && dr == compiled_project_image_result::success &&
+        shared.size() < standard.size(), "V33 adaptive selection reduces persisted size")) return;
+#if defined(_WIN32)
+    const server_abi_configuration abi{abi_target::windows_x64, 8};
+#else
+    const server_abi_configuration abi{abi_target::posix_x64, 8};
+#endif
+    std::vector<std::byte> bytes, gold, gold_runtime;
+    for (const bool use_shared : {false, true}) {
+        const auto& selected = use_shared ? shared : standard;
+        std::vector<std::byte> image(selected.size());
+        compiled_project_view view;
+        if (!tests.expect(encode_compiled_project_image(f.strings, f.identities, f.G, f.assigns, f.files, f.sources, selected, image) == compiled_project_image_result::success &&
+            view.bind(image) == compiled_project_image_result::success &&
+            view.format_version() == (use_shared ? compiled_project_shared_format_version : compiled_project_format_version) &&
+            view.verify_contents() == compiled_project_image_result::success,
+            "V32/V33 version and full integrity validation")) return;
+        for (std::size_t i = 0; i < targets.size(); ++i)
+            if (!tests.expect(view.find_link_target({targets[i], endpoint_ref::from_path(ref_path)}) == handles[i],
+                "V32/V33 preserves exact link WHERE")) return;
+        shm_layout layout; shm_type_batch types; shm_runtime_v2 plan;
+        if (!tests.expect(prepare_shm_layout(view, abi, layout) == shm_layout_result::success &&
+            prepare_shm_type_batch_inline64(view, abi, layout, types) == shm_type_batch_result::success &&
+            prepare_shm_runtime_v2_physical_plan(view, abi, layout, plan) == shm_runtime_v2_result::success,
+            "V32/V33 prepare same Runtime plan")) return;
+        compiled_project_runtime_type_counts counts; shm_type_batch_compiled_counts(types, counts);
+        runtime_project_layout size;
+        if (!tests.expect(prepare_runtime_project_layout(view, counts, size, &plan) == runtime_project_image_result::success,
+            "V32/V33 Runtime layout")) return;
+        std::vector<std::byte> runtime_image(size.size()); runtime_project_view runtime;
+        if (!tests.expect(encode_runtime_project_image(size, runtime_image) == runtime_project_image_result::success &&
+            encode_shm_layout_columns(layout, abi, runtime_image) == shm_layout_result::success &&
+            encode_shm_type_batch_physical_columns(types, runtime_image) == shm_type_batch_result::success &&
+            encode_shm_runtime_v2_physical_columns(plan, layout, runtime_image) == shm_runtime_v2_result::success &&
+            runtime.bind(runtime_image) == runtime_project_image_result::success,
+            "V32/V33 persisted Runtime valid")) return;
+        if (!use_shared) { gold_runtime = runtime_image; bytes.resize(static_cast<std::size_t>(layout.size())); }
+        else if (!tests.expect(gold_runtime == runtime_image && bytes.size() == layout.size(), "V32/V33 identical persisted Runtime and SHM layout")) return;
+        shm_layout attached; attach_shm_layout_columns(runtime, attached); shm_runtime_v2 model;
+        std::fill(bytes.begin(), bytes.end(), std::byte{});
+        if (!tests.expect(prepare_shm_runtime_v2_persisted(runtime, abi, attached, model) == shm_runtime_v2_result::success &&
+            materialize_shm_runtime_v2_canonical(model, abi, attached, bytes) == shm_runtime_v2_result::success &&
+            mark_shm_runtime_v2_links(model, abi, attached, bytes) == shm_runtime_v2_result::success &&
+            materialize_shm_runtime_v2_objects(model, abi, attached, bytes) == shm_runtime_v2_result::success &&
+            materialize_shm_runtime_v2_links(model, abi, attached, bytes) == shm_runtime_v2_result::success,
+            "V32/V33 LOAD materialization")) return;
+        if (!use_shared) gold = bytes;
+        else tests.expect(gold == bytes, "V32/V33 identical materialized native references");
+    }
 }
 
 void test_pointer_address_persistence_runtime(test_state& tests) {
@@ -13968,6 +14056,7 @@ int main() {
             test_packed_char_persistence_and_bounds(tests);
         test_whole_char_array_persistence(tests);
         test_publish_compact_link_layout(tests);
+        test_publish_adaptive_shared_v33(tests);
         test_pointer_address_persistence_runtime(tests);
         test_nominal_scalar_persistence(tests);
         test_class_abi_persistence(

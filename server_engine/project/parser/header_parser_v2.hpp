@@ -8,6 +8,15 @@
 
 #include "../frontend/preprocessor_v2.hpp"
 #include "header_record_index.hpp"
+#if defined(CW_HEADER_CTOR_STRING_BATCH) || defined(CW_HEADER_CTOR_REFERENCE_SPELLING)
+#include "header_ctor_batch.hpp"
+#endif
+#ifdef CW_HEADER_CTOR_PREFIX_CACHE
+#include "header_ctor_prefix_cache.hpp"
+#endif
+#ifdef CW_HEADER_CTOR_CENSUS
+#include <unordered_set>
+#endif
 #include "header_template_definitions_v2.hpp"
 #ifdef CW_HEADER_MODEL_V2
 #include "header_model_v2.hpp"
@@ -70,6 +79,36 @@ struct header_parser_v2_profile final {
     double member_sample_ms = 0;
     std::uint64_t constructor_calls = 0;
     double constructor_ms = 0;
+#ifdef CW_HEADER_CTOR_BATCH_PROFILE
+    std::uint64_t batch_string_assignments = 0;
+    std::uint64_t batch_string_bytes = 0;
+    std::uint64_t batch_batch_assignments = 0;
+    std::uint64_t batch_batch_bytes = 0;
+    std::uint64_t batch_batch_fallback_bytes = 0;
+    std::uint64_t batch_relative_requests = 0;
+    std::uint64_t batch_relative_eligible = 0;
+    std::uint64_t batch_relative_hits = 0;
+    std::uint64_t batch_relative_misses = 0;
+    std::uint64_t batch_relative_bypass = 0;
+#endif
+#ifdef CW_HEADER_CTOR_CENSUS
+    std::uint64_t ctor_tokens = 0;
+    std::uint64_t ctor_direct = 0;
+    std::uint64_t ctor_body = 0;
+    std::uint64_t ctor_initializers = 0;
+    std::uint64_t ctor_nested_apply = 0;
+    std::uint64_t ctor_nested_waiting = 0;
+    std::uint64_t ctor_referent = 0;
+    std::uint64_t ctor_prefix_eligible = 0;
+    std::uint64_t ctor_prefix_hits = 0;
+    std::uint64_t ctor_prefix_misses = 0;
+    std::uint64_t ctor_target_dropped = 0;
+    std::uint64_t ctor_direct_apply_calls = 0, ctor_direct_apply_samples = 0;
+    double ctor_direct_apply_sample_ms = 0;
+    std::uint64_t ctor_nested_apply_calls = 0, ctor_nested_apply_samples = 0;
+    double ctor_nested_apply_sample_ms = 0;
+    std::unordered_set<std::string> ctor_targets, ctor_shapes;
+#endif
     std::uint64_t graph_define_calls = 0;
     std::uint64_t graph_defined_members = 0;
     double graph_define_ms = 0;
@@ -260,6 +299,24 @@ private:
         string_id name{};
         std::uint64_t index = 0;
     };
+#ifdef CW_HEADER_CTOR_PREFIX_CACHE
+    using ctor_prefix_cache = detail::header_ctor_prefix_cache<nested_path_step, type_ref>;
+    ctor_prefix_cache* active_ctor_prefix = nullptr;
+#endif
+#ifdef CW_HEADER_CTOR_CENSUS
+    bool in_ctor_census = false;
+#endif
+#ifdef CW_HEADER_CTOR_STRING_BATCH
+    struct ctor_string_prefix final {
+        type_ref leaf{};
+        std::uint64_t bound = 0;
+        std::string spelling;
+        bool ready = false;
+    };
+#endif
+#ifdef CW_HEADER_CTOR_REFERENCE_SPELLING
+    detail::header_ctor_spelling_cache<nested_path_step> ctor_spelling_cache;
+#endif
     struct nested_operation final {
         string_id root{};
         string_id referent{};
@@ -401,7 +458,16 @@ private:
         const nested_operation& operation,
         std::span<const member_record> members,
         const record_member_name_set& names,
-        record_nested_state& nested) noexcept;
+        record_nested_state& nested
+#ifdef CW_HEADER_CTOR_STRING_BATCH
+        , ctor_string_prefix* prepared = nullptr
+#endif
+        ) noexcept;
+#ifdef CW_HEADER_CTOR_STRING_BATCH
+    [[nodiscard]] server_status commit_nested_scalar(type_ref type,
+        construction_value value, file_id file, source_range source,
+        const std::string& spelling, record_nested_state& nested) noexcept;
+#endif
 
     [[nodiscard]] server_status append_nested_operation(
         nested_operation&& operation,
