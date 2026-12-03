@@ -3262,36 +3262,18 @@ public:
         }
 
         if (runtime.persisted_physical_value) {
+            const bool fast = properties.reference_size == 8;
             for (std::size_t index = 0;
                  index < runtime.persisted_links.size();
                  ++index) {
-
-                const auto& link =
-                    runtime.persisted_links[index];
-
-                if ((link.flags &
-                        shm_runtime_v2_physical_link_live) ==
-                    0) {
-                    continue;
-                }
-
+                const auto link = runtime.persisted_links[index];
+                if ((link.flags & shm_runtime_v2_physical_link_live) == 0) continue;
+                if (fast && try_resolve_fused_direct(index, link)) continue;
                 shm_offset ignored = 0;
-
-                const auto resolved =
-                    resolve_link(
-                        index,
-                        ignored);
-
-                if (resolved !=
-                    shm_runtime_v2_result::
-                        success) {
-
-                    return resolved;
-                }
+                const auto resolved = resolve_link(index, ignored);
+                if (resolved != shm_runtime_v2_result::success) return resolved;
             }
-
-            return shm_runtime_v2_result::
-                success;
+            return shm_runtime_v2_result::success;
         }
 
         for (std::size_t index = 0;
@@ -4000,6 +3982,40 @@ private:
         return reference_source(
             word,
             output_value);
+    }
+
+    [[nodiscard]] bool try_resolve_fused_direct(
+        std::size_t index,
+        const shm_runtime_v2_physical_link& link) noexcept {
+        if (link.source_program != 0 || link.target_program != 0 ||
+            index >= link_handle::maximum_slot) return false;
+        auto& state = runtime.persisted_link_states[index];
+        if (state != shm_runtime_v2::link_state::marked) return false;
+        const auto target = runtime.persisted_link_target_slots[index];
+        if (target != link.target || !reference_fits(target)) return false;
+        auto* slot = shm.data() + static_cast<std::size_t>(target);
+        std::uint64_t stored = 0;
+        std::memcpy(&stored, slot, sizeof(stored));
+        if (stored != pending_value(static_cast<std::uint32_t>(index + 1)))
+            return false;
+        const bool source_reference =
+            (link.flags & shm_runtime_v2_physical_link_source_reference) != 0;
+        std::uint64_t value = 0;
+        if (source_reference) {
+            if (!reference_fits(link.source)) return false;
+            std::memcpy(&value, shm.data() + static_cast<std::size_t>(link.source), sizeof(value));
+            if (!runtime_address(value)) return false;
+        } else {
+            if (link.source >= layout.size()) return false;
+            value = base_address + link.source;
+        }
+        std::memcpy(slot, &value, sizeof(value));
+        state = shm_runtime_v2::link_state::resolved;
+        if (telemetry != nullptr) {
+            if (source_reference) ++telemetry->dereference_reads;
+            ++telemetry->links_resolved;
+        }
+        return true;
     }
 
     [[nodiscard]] shm_runtime_v2_result
