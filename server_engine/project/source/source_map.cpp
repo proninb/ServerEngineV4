@@ -1,5 +1,8 @@
 #include "../construction/publish_source_profile.hpp"
 #include "source_map.hpp"
+#include <cstdio>
+#include "../graph/native_link_store.hpp"
+#include <type_traits>
 
 #include <algorithm>
 #include <limits>
@@ -537,6 +540,7 @@ server_status source_map::reset(
         active_root_begin = 0;
         active_dependency_begin = 0;
         active_initialization_begin = 0;
+        native_staging.reset();
         bulk_next_link = 0;
         finalized_value = false;
 
@@ -553,7 +557,7 @@ server_status source_map::begin_root(
     if (!root ||
         active_root ||
         finalized_value ||
-        contributions.size() > max_index ||
+        staged_size() > max_index ||
         dependencies.size() > max_index) {
 
         return server_status::
@@ -592,7 +596,7 @@ server_status source_map::begin_root(
 
         active_root_begin =
             static_cast<std::uint32_t>(
-                contributions.size());
+                staged_size());
 
         active_dependency_begin =
             static_cast<std::uint32_t>(
@@ -672,20 +676,44 @@ void source_map::grow_contribution_index() {
 
 // Staging-only map. All handles must be newly created, consecutive, and
 // emitted exactly once, across roots. Normal deduplication is not applicable.
-server_status source_map::begin_new_link_staging(std::size_t before) noexcept {
+server_status source_map::begin_new_link_staging(std::size_t before, bool native) noexcept {
     if (bulk_next_link || active_root || finalized_value ||
         !root_ranges.empty() || !file_ranges.empty() || !contributions.empty() ||
         !dependencies.empty() || !initialization_targets.empty() || !root_seen.empty() ||
         before > source_data_ref::slot_mask)
         return server_status::project_configuration_invalid;
+    if (native) {
+        try { native_staging.begin(); } catch (...) { return server_status::io_error; }
+    }
     bulk_next_link = static_cast<std::uint32_t>(before) + 1;
     return server_status::success;
 }
 
 bool source_map::reserve_publish_contributions(std::size_t extra) noexcept {
     if (!bulk_next_link || active_root || finalized_value || extra > max_index - contributions.size()) return false;
+    if (native_staging.enabled()) return true;
     try { contributions.reserve(contributions.size() + extra); return true; }
     catch (...) { return false; }
+}
+
+server_status source_map::append_native_producer_pattern(std::span<const file_id> files,
+    std::size_t before,std::uint32_t& id) noexcept {
+    if (!native_staging.enabled() || !bulk_next_link || !active_root || finalized_value || files.empty() ||
+        before >= source_data_ref::slot_mask || before+1 != bulk_next_link)
+        return server_status::project_configuration_invalid;
+    if (files.size() > source_data_ref::slot_mask-before || files.size() > max_index-staged_size())
+        return server_status::io_error;
+    try {
+        const auto counts=native_staging.prepare(files,id);
+        if (!counts.empty() && counts.back().file.value()>file_ranges.size())
+            file_ranges.resize(counts.back().file.value());
+        for (auto c:counts) if (c.count>max_index-file_ranges[c.file.value()-1].count)
+            return server_status::io_error;
+        native_staging.append_pattern(id,before+1);
+        for (auto c:counts) file_ranges[c.file.value()-1].count+=c.count;
+        bulk_next_link+=static_cast<std::uint32_t>(files.size());
+        return server_status::success;
+    } catch (...) {return server_status::io_error;}
 }
 
 server_status source_map::append_new_link_range(
@@ -694,7 +722,7 @@ server_status source_map::append_new_link_range(
         before >= source_data_ref::slot_mask || before + 1 != bulk_next_link)
         return server_status::project_configuration_invalid;
     if (files.size() > source_data_ref::slot_mask - before ||
-        files.size() > max_index - contributions.size())
+        files.size() > max_index - staged_size())
         return server_status::io_error;
     std::uint32_t max_file = 0;
     for (const auto file : files) {
@@ -720,6 +748,7 @@ server_status source_map::append_new_link_range(
                     source_data_ref::kind_shift) | slot)};
             ++range.count;
         }
+        native_staging.note_dense(start,files.size());
         bulk_next_link += static_cast<std::uint32_t>(files.size());
         return server_status::success;
     } catch (...) { return server_status::io_error; }
@@ -730,13 +759,15 @@ server_status source_map::append_new_link(file_id file, link_handle link) noexce
     if (!bulk_next_link || !active_root || finalized_value || !file || !data ||
         link.value() != bulk_next_link)
         return server_status::project_configuration_invalid;
-    if (contributions.size() >= max_index)
+    if (staged_size() >= max_index)
         return server_status::io_error;
     try {
         if (file.value() > file_ranges.size()) file_ranges.resize(file.value());
         auto& range = file_ranges[file.value()-1];
         if (range.count == max_index) return server_status::io_error;
+        const auto start = contributions.size();
         contributions.push_back({file, data});
+        native_staging.note_dense(start,1);
         ++range.count;
         ++bulk_next_link;
         return server_status::success;
@@ -1004,7 +1035,7 @@ server_status source_map::end_root() noexcept {
         active_root.value() - 1] = {
             active_root_begin,
             static_cast<std::uint32_t>(
-                contributions.size() -
+                staged_size() -
                 active_root_begin),
         };
 
@@ -1040,7 +1071,7 @@ server_status source_map::merge_deferred_links(const source_map& staged) noexcep
     if (this == &staged || active_root || finalized_value ||
         staged.active_root || staged.finalized_value ||
         !staged.dependencies.empty() || !staged.initialization_targets.empty() ||
-        staged.contributions.size() > max_index - contributions.size()) {
+        staged.staged_size() > max_index - contributions.size()) {
         return server_status::project_configuration_invalid;
     }
     try {
@@ -1053,7 +1084,7 @@ server_status source_map::merge_deferred_links(const source_map& staged) noexcep
             if (!entry.file || entry.data.kind() != source_data_kind::link || !entry.data)
                 return server_status::project_configuration_invalid;
         }
-        if (staged.contributions.empty()) return server_status::success;
+        if (!staged.staged_size()) return server_status::success;
 
         // Preserve the original physical contribution order (Header roots
         // may precede Source roots with smaller file IDs). Empty roots must
@@ -1079,7 +1110,7 @@ server_status source_map::merge_deferred_links(const source_map& staged) noexcep
             physical[i].count += staged.file_ranges[i].count;
         }
         std::vector<source_contribution_record> merged;
-        merged.reserve(contributions.size() + staged.contributions.size());
+        merged.reserve(contributions.size() + staged.staged_size());
         std::size_t consumed = 0, appended = 0;
         for (const auto index : order) {
             const auto old = root_ranges[index];
@@ -1091,18 +1122,35 @@ server_status source_map::merge_deferred_links(const source_map& staged) noexcep
             consumed += old.count;
             if (index < staged.completed_roots.size() && staged.completed_roots[index]) {
                 const auto extra = staged.root_ranges[index];
-                if (extra.begin > staged.contributions.size() ||
-                    extra.count > staged.contributions.size() - extra.begin)
+                if (extra.begin > staged.staged_size() ||
+                    extra.count > staged.staged_size() - extra.begin)
                     return server_status::project_artifact_invalid;
-                merged.insert(merged.end(), staged.contributions.begin() + extra.begin,
+                if (staged.native_staging.enabled()) {
+                    static_assert(std::is_trivially_copyable_v<source_contribution_record> &&
+                        std::is_standard_layout_v<source_contribution_record> &&
+                        offsetof(source_contribution_record,file)==0 && offsetof(source_contribution_record,data)==4);
+                    staged.native_staging.append_range(std::span<const source_contribution_record>{staged.contributions},
+                        extra.begin,extra.count,merged,[](file_id file,std::uint32_t slot) {
+                            return source_contribution_record{file,source_data_ref::from_raw(
+                                (static_cast<std::uint32_t>(source_data_kind::link)<<source_data_ref::kind_shift)|slot)};
+                        },
+                            static_cast<std::uint32_t>(source_data_kind::link)<<source_data_ref::kind_shift);
+                } else merged.insert(merged.end(), staged.contributions.begin() + extra.begin,
                     staged.contributions.begin() + extra.begin + extra.count);
                 appended += extra.count;
             }
             ranges[index] = {begin, static_cast<std::uint32_t>(merged.size() - begin)};
         }
-        if (consumed != contributions.size() || appended != staged.contributions.size())
+        if (consumed != contributions.size() || appended != staged.staged_size())
             return server_status::project_artifact_invalid;
 
+        if (staged.native_staging.enabled()) std::fprintf(stderr,
+            "NATIVE_PROVENANCE_STATS logical=%llu dense=%llu structural=%llu patterns=%llu capacity=%llu\n",
+            (unsigned long long)staged.staged_size(),(unsigned long long)staged.contributions.size(),
+            (unsigned long long)(staged.staged_size()-staged.contributions.size()),
+            (unsigned long long)staged.native_staging.pattern_count(),
+            (unsigned long long)(staged.contributions.capacity()*sizeof(source_contribution_record)+staged.native_staging.capacity_bytes()));
+        if (staged.native_staging.enabled()) std::fprintf(stderr,"INTEGRATION_PROVENANCE mode=2\n");
         contributions.swap(merged);
         root_ranges.swap(ranges);
         file_ranges.swap(physical);

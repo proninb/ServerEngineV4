@@ -6360,7 +6360,7 @@ prepare_compiled_project_layout(
         try {
             const auto objects = G.object_entries();
             const auto identities_by_object = G.object_identity_entries();
-            const auto links = G.link_entries();
+            const auto links = G.publish_link_entries();
             if (objects.size() > object_handle::maximum_slot || links.size() > link_handle::maximum_slot ||
                 identities.size() > identity_ref::maximum_slot)
                 return compiled_project_image_result::invalid_state;
@@ -6372,19 +6372,37 @@ prepare_compiled_project_layout(
                     return compiled_project_image_result::invalid_state;
                 owner_by_identity[id.slot()] = static_cast<std::uint32_t>(o);
             }
+            const auto owner_of = [&](identity_ref who) noexcept -> std::uint32_t {
+                if (!who || who.kind() != identity_kind::object || who.slot() >= owner_by_identity.size()) return UINT32_MAX;
+                const auto o = owner_by_identity[who.slot()];
+                return o < objects.size() && identities_by_object[o] == who ? o : UINT32_MAX;
+            };
             const auto owner = [&](std::uint32_t h) noexcept -> std::uint32_t {
                 const auto target = links[h - 1].target;
-                if (!target.object || target.object.kind() != identity_kind::object || !target.member ||
-                    target.object.slot() >= owner_by_identity.size()) return UINT32_MAX;
-                const auto o = owner_by_identity[target.object.slot()];
-                return o < objects.size() && identities_by_object[o] == target.object ? o : UINT32_MAX;
+                return target.member ? owner_of(target.object) : UINT32_MAX;
             };
-            if (!shared_link_index_experiment::build(static_cast<std::uint32_t>(objects.size()),
+            bool built=false;
+            if(G.native_links_active()) {
+                const auto direct_enumerate=[&](auto&& dense_emit,auto&& range_emit){
+                    return links.visit_target_runs([&](std::uint32_t first,auto records){
+                        for(std::size_t i=0;i<records.size();++i){const auto target=records[i].target;
+                            if(!target.member||!dense_emit(owner_of(target.object),first+static_cast<std::uint32_t>(i)+1,target.member.value()))return false;}
+                        return true;
+                    },[&](std::uint32_t first,identity_ref who,auto recipes){return range_emit(owner_of(who),first+1,recipes);});
+                };
+                built=shared_link_index_experiment::build_direct(static_cast<std::uint32_t>(objects.size()),
+                    static_cast<std::uint32_t>(links.size()),direct_enumerate,
+                    [&](std::uint32_t o){return objects[o].type.value();},
+                    [](std::uint32_t){return true;},shared_words);
+            } else {
+                std::fprintf(stderr,"CW_RELEASE_INDEX_DENSE_FALLBACK requested=4 links=%llu\n",(unsigned long long)links.size());
+                built=shared_link_index_experiment::build(static_cast<std::uint32_t>(objects.size()),
                     static_cast<std::uint32_t>(links.size()), owner,
                     [&](std::uint32_t h) { return links[h - 1].target.member.value(); },
                     [&](std::uint32_t o) { return objects[o].type.value(); },
-                    [](std::uint32_t) { return true; }, shared_words))
-                return compiled_project_image_result::invalid_state;
+                    [](std::uint32_t) { return true; }, shared_words);
+            }
+            if(!built)return compiled_project_image_result::invalid_state;
         } catch (...) { return compiled_project_image_result::failed; }
     }
 
@@ -7917,7 +7935,7 @@ encode_compiled_project_image(const string_table &strings,
                     link_target_index);
 
         const auto links =
-            G.link_entries();
+            G.publish_link_entries();
 
         if (shared) {
             const auto& words = prepared_layout.shared_link_index_words;
@@ -7927,13 +7945,8 @@ encode_compiled_project_image(const string_table &strings,
         }
         const auto mask = link_target_index_count - 1;
 
-        for (std::size_t index = 0;
-             index <
-                links.size();
-             ++index) {
-
-            const auto& value =
-                links[index];
+        std::size_t index = 0;
+        for (const auto value : links) {
 
             auto* record =
                 values +
@@ -7956,6 +7969,7 @@ encode_compiled_project_image(const string_table &strings,
                 record + 12,
                 value.target.member.value());
 
+            ++index;
             if (shared) continue;
             const auto hash =
                 link_target_hash(
@@ -7983,7 +7997,7 @@ encode_compiled_project_image(const string_table &strings,
                     write_u32(
                         slot + 4,
                         static_cast<std::uint32_t>(
-                            index + 1));
+                            index));
 
                     break;
                 }

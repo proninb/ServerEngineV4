@@ -4,6 +4,7 @@
  * All offsets below are u32 word offsets relative to section 25.
  */
 #pragma once
+#include "direct_shared_index.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -130,6 +131,61 @@ bool build(u32 objects,u32 links,Owner owner,Member member,Type type,Live live,s
     output[12]=static_cast<u32>(output.size());output.insert(output.end(),slots.begin(),slots.end());
     output[13]=static_cast<u32>(output.size());output.insert(output.end(),bitmap.begin(),bitmap.end());
     output[14]=static_cast<u32>(output.size());if(output.size()%2)output.push_back(0);return true;
+}
+template<class Enumerate,class Type,class Live>
+bool build_direct(u32 objects,u32 links,Enumerate enumerate,Type type,Live live,std::vector<u32>& output) {
+    output.clear();
+    if constexpr(std::endian::native!=std::endian::little) return false;
+    if(objects>=0x3fffffffu || links>0x3fffffffu) return false;
+    direct_shared_index01::collection<Entry> data;
+    if(!data.build(objects,links,enumerate))return false;
+    const auto& offsets=data.offsets;
+    direct_shared_index01::prepared_cache<Entry> cache;
+    std::vector<Entry> scratch;
+    std::vector<Binding> bindings(objects);
+    std::vector<Pattern> patterns;
+    std::vector<u32> keys,handles(links),types,slots,bitmap((u64(links)+31)/32);
+    std::unordered_map<u64,std::vector<u32>> groups;
+    for(u32 o=0;o<objects;++o){
+        const u32 a=offsets[o],n=offsets[o+1]-a,t=type(o);
+        const auto d=data.dense_for(o);const auto rs=data.runs_for(o);
+        const bool eligible=rs.size()==1;
+        u64 signature=0;
+        if(eligible){signature=cache.hash(t,d,rs[0]);
+            if(const auto* hit=cache.find(t,d,rs[0],signature)){
+                bindings[o]={hit->pattern,a};
+                for(u32 j=0;j<n;++j){const u32 p=hit->order[j];const u32 h=p<d.size()?d[p].where:rs[0].first+p-static_cast<u32>(d.size());handles[a+j]=h;if(live(h))bitmap[(h-1)/32]|=u32(1)<<((h-1)%32);}
+                continue;
+            }
+        }
+        scratch.clear();
+        for(u32 i=0;i<d.size();++i)scratch.push_back({d[i].member,eligible?i:d[i].where});
+        for(const auto& r:rs)for(u32 i=0;i<r.count;++i)scratch.push_back({r.read(r.data,i),eligible?static_cast<u32>(d.size())+i:r.first+i});
+        if(scratch.size()!=n)return false;
+        if(n>1){std::sort(scratch.begin(),scratch.end(),[](Entry x,Entry y){return x.member<y.member;});}
+        if(std::adjacent_find(scratch.begin(),scratch.end(),[](Entry x,Entry y){return x.member==y.member;})!=scratch.end())return false;
+        u64 hash=mix(t);for(const auto e:scratch)hash=mix(hash^e.member);
+        auto& candidates=groups[hash];u32 id=no_slot;
+        for(auto p:candidates){const auto& q=patterns[p];if(types[p]!=t||q.count!=n)continue;bool same=true;for(u32 j=0;j<n;++j)if(keys[q.begin+j]!=scratch[j].member){same=false;break;}if(same){id=p;break;}}
+        if(id==no_slot){if(patterns.size()>=no_slot||keys.size()+u64(n)>no_slot)return false;id=static_cast<u32>(patterns.size());patterns.push_back({static_cast<u32>(keys.size()),n,0,0});types.push_back(t);candidates.push_back(id);for(auto e:scratch)keys.push_back(e.member);}
+        if(eligible)cache.insert(t,d,rs[0],signature,id,scratch);
+        bindings[o]={id,a};
+        for(u32 j=0;j<n;++j){const u32 p=scratch[j].where;const u32 h=!eligible?p:(p<d.size()?d[p].where:rs[0].first+p-static_cast<u32>(d.size()));handles[a+j]=h;if(live(h))bitmap[(h-1)/32]|=u32(1)<<((h-1)%32);}
+    }
+    for(auto& p:patterns){if(!p.count)continue;u64 cap=std::bit_ceil(u64(p.count)*2);if(cap>no_slot||slots.size()+cap>no_slot)return false;p.local_begin=static_cast<u32>(slots.size());p.mask=static_cast<u32>(cap-1);slots.resize(slots.size()+static_cast<std::size_t>(cap));for(u32 j=0;j<p.count;++j){u32 pos=static_cast<u32>(mix(keys[p.begin+j]))&p.mask;while(slots[p.local_begin+pos])pos=(pos+1)&p.mask;slots[p.local_begin+pos]=j+1;}}
+    const u64 total=header_words+u64(objects)*2+u64(patterns.size())*4+keys.size()+handles.size()+slots.size()+bitmap.size();
+    if(total+1>no_slot)return false;
+    output.reserve(static_cast<std::size_t>((total+1)&~u64(1)));output.resize(header_words);
+    output[0]=magic;output[1]=1;output[2]=objects;output[3]=links;output[4]=static_cast<u32>(patterns.size());output[5]=static_cast<u32>(keys.size());output[6]=static_cast<u32>(slots.size());output[7]=static_cast<u32>(bitmap.size());
+    output[8]=static_cast<u32>(output.size());for(auto b:bindings){output.push_back(b.pattern);output.push_back(b.begin);}
+    output[9]=static_cast<u32>(output.size());for(auto p:patterns){output.push_back(p.begin);output.push_back(p.count);output.push_back(p.local_begin);output.push_back(p.mask);}
+    output[10]=static_cast<u32>(output.size());output.insert(output.end(),keys.begin(),keys.end());
+    output[11]=static_cast<u32>(output.size());output.insert(output.end(),handles.begin(),handles.end());
+    output[12]=static_cast<u32>(output.size());output.insert(output.end(),slots.begin(),slots.end());
+    output[13]=static_cast<u32>(output.size());output.insert(output.end(),bitmap.begin(),bitmap.end());
+    output[14]=static_cast<u32>(output.size());if(output.size()%2)output.push_back(0);
+    std::fprintf(stderr,"DIRECT_INDEX_STATS mode=4 links=%u objects=%u patterns=%llu keys=%llu dense_entries=%llu range_count=%llu collection_payload=%llu scratch_payload=%llu full_entry_bytes=0 cached_words=%llu cache_patterns=%llu cache_payload=%llu\n",links,objects,(unsigned long long)patterns.size(),(unsigned long long)keys.size(),(unsigned long long)data.dense.size(),(unsigned long long)data.ranges.size(),(unsigned long long)data.payload(),(unsigned long long)(scratch.capacity()*sizeof(Entry)),(unsigned long long)cache.stored,(unsigned long long)cache.patterns,(unsigned long long)cache.payload());
+    return true;
 }
 // Trivially copyable, non-owning view; only bind after outer section bounds checks.
 struct View {

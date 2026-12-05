@@ -7,6 +7,7 @@
  * File Context DAG.
  */
 #pragma once
+#include "staged_link_store.hpp"
 
 #include "../file/file_context.hpp"
 #include "../graph/link_handle.hpp"
@@ -439,7 +440,8 @@ public:
     // Construction-only merge of newly created links belonging to closed
     // roots. The staging map must contain only new link contributions.
     // Dependency and initialization ranges are not modified.
-    [[nodiscard]] server_status begin_new_link_staging(std::size_t before) noexcept;
+    [[nodiscard]] server_status begin_new_link_staging(std::size_t before, bool native=false) noexcept;
+    [[nodiscard]] server_status append_native_producer_pattern(std::span<const file_id>, std::size_t, std::uint32_t&) noexcept;
     bool reserve_publish_contributions(std::size_t extra) noexcept;
     [[nodiscard]] server_status append_new_link(file_id file, link_handle link) noexcept;
     [[nodiscard]] server_status append_new_link_range(
@@ -586,6 +588,10 @@ private:
     std::uint32_t active_dependency_begin = 0;
     std::uint32_t active_initialization_begin = 0;
     bool capture_build_acceleration = true;
+    native_links01::staged_store<file_id> native_staging;
+    [[nodiscard]] std::size_t staged_size() const noexcept {
+        return native_staging.enabled() ? native_staging.size() : contributions.size();
+    }
     std::uint32_t bulk_next_link = 0; // zero: ordinary map
     bool finalized_value = false;
 };

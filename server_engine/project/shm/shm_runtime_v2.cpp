@@ -1,3 +1,4 @@
+#include "release_link_eligibility.hpp"
 #include "../graph/construction_semantics.hpp"
 #include "../persistence/byte_patch.hpp"
 #include "shm_runtime_v2.hpp"
@@ -587,15 +588,22 @@ private:
             if (int(w2)+int(w4)+int(w8)>1) return shm_runtime_v2_result::invalid_input;
             const std::size_t workers=w8?8u:w4?4u:w2?2u:1u;
             if (workers>1) {
-                // Experimental dense compact PUBLISH only. Never silently
-                // report a serial fallback as successful parallel timing.
-                if (project.link_count()<workers || project.live_link_count()!=project.link_count() ||
-                    !can_pack_stage(layout.size(),project.link_count()) ||
-                    rpp01::flag("CW_LINK_BATCH_CENSUS") || execution_lane_capacity()<workers) {
-                    std::fprintf(stderr,"CW_LINK_PARALLEL_UNSUPPORTED\n");
-                    return shm_runtime_v2_result::invalid_input;
+                // Eligibility failure is not a semantic or artifact failure.
+                // Preserve the existing serial builder and all of its checks.
+                const auto links = project.link_count();
+                const auto live = project.live_link_count();
+                const auto lanes = execution_lane_capacity();
+                const bool packable = can_pack_stage(layout.size(),links);
+                const bool census = rpp01::flag("CW_LINK_BATCH_CENSUS");
+                const auto reason = release_link_eligibility01::rejection(workers,links,live,packable,census,lanes);
+                if (!reason) {
+                    std::fprintf(stderr,"CW_RELEASE_LINK_PATH mode=parallel workers=%llu links=%llu live=%llu lanes=%llu packable=%u census=%u reason=0\n",
+                        (unsigned long long)workers,(unsigned long long)links,(unsigned long long)live,(unsigned long long)lanes,unsigned(packable),unsigned(census));
+                    // A real parallel execution failure remains a failure.
+                    return build_links_parallel(workers,link_allocate);
                 }
-                return build_links_parallel(workers,link_allocate);
+                std::fprintf(stderr,"CW_RELEASE_LINK_PATH mode=serial_fallback workers=%llu links=%llu live=%llu lanes=%llu packable=%u census=%u reason=%u\n",
+                    (unsigned long long)workers,(unsigned long long)links,(unsigned long long)live,(unsigned long long)lanes,unsigned(packable),unsigned(census),reason);
             }
         }
 

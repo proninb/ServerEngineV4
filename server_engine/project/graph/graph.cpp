@@ -253,7 +253,7 @@ const link_record* graph::find(
     link_handle link) const noexcept {
 
     return contains(link)
-        ? &links[link.value() - 1]
+        ? links.pointer_at(link.value() - 1)
         : nullptr;
 }
 
@@ -3267,6 +3267,28 @@ void graph::insert_link_target_index(
 
 #endif
 
+server_status graph::begin_native_links() noexcept {
+    if (!native_links_allowed() || !publish_direct_materialization_enabled())
+        return server_status::project_configuration_invalid;
+    try { links.begin(); return server_status::success; }
+    catch (...) { return server_status::io_error; }
+}
+server_status graph::append_native_pattern(std::span<const link_record> records, identity_ref object,
+    std::uint32_t& id, std::size_t& before) noexcept {
+    require_publish_link_index_open(); before = links.size();
+    if (!links.native() || !native_links_allowed() || records.empty() || !object ||
+        records.size() > static_cast<std::size_t>(link_handle::maximum_slot)-before)
+        return server_status::project_configuration_invalid;
+    try { links.append_pattern(records,object,id); return server_status::success; }
+    catch (...) { return server_status::io_error; }
+}
+void graph::report_native_links() const noexcept {
+    if (!links.native()) return;
+    std::fprintf(stderr,"NATIVE_LINK_STATS logical=%llu dense=%llu structural=%llu recipes=%llu ranges=%llu capacity=%llu\n",
+        (unsigned long long)links.size(),(unsigned long long)links.dense_count(),
+        (unsigned long long)(links.size()-links.dense_count()),(unsigned long long)links.recipe_count(),
+        (unsigned long long)links.run_count(),(unsigned long long)links.capacity_bytes());
+}
 bool graph::reserve_publish_default_links(std::size_t extra) noexcept {
     if (!publish_batch_reserve_enabled() || extra > link_handle::maximum_slot - links.size()) return false;
     try { links.reserve(links.size() + extra); return true; }
@@ -3899,6 +3921,10 @@ server_status graph::finish_default_link_batch(std::size_t before) noexcept {
         return server_status::project_configuration_invalid;
     const auto count = links.size()-before;
     if (!count) return server_status::success;
+    if (links.native()) {
+        if (!publish_index_elide) return server_status::project_configuration_invalid;
+        try { links.seal(); } catch (...) { return server_status::io_error; }
+    }
     if (publish_index_elide) {
         // CSR has already established uniqueness and type validation. The
         // dense records and their WHEREs are complete. Only the transient
@@ -3913,7 +3939,7 @@ server_status graph::finish_default_link_batch(std::size_t before) noexcept {
     // No allocation or failure after capacity preparation. All targets were
     // validated and claimed exactly once by the producer's object-local index.
     for (std::size_t i=before;i<links.size();++i)
-        insert_link_target_index(link_target_index, link_target_key(links[i].target),
+        insert_link_target_index(link_target_index, link_target_key(links.at(i).target),
             link_handle{static_cast<std::uint32_t>(i+1)});
     link_target_index_count += count;
     return server_status::success;
@@ -3940,7 +3966,7 @@ server_status graph::append_validated_default_range(
         if (!record.source.object || !record.source.member || !link_target_key(record.target))
             return server_status::project_configuration_invalid;
     try {
-        links.insert(links.end(), records.begin(), records.end());
+        links.append(records);
         return server_status::success;
     } catch (...) { return server_status::io_error; }
 }
@@ -4036,9 +4062,9 @@ server_status graph::rebind_resolved_link(
         return server_status::project_configuration_invalid;
     if (const auto existing = find_link_target(target); existing) {
         const auto slot = static_cast<std::size_t>(existing.value());
-        if (slot == 0 || slot > links.size() || links[slot - 1].target != target)
+        if (slot == 0 || slot > links.size() || links.at(slot - 1).target != target)
             return server_status::project_artifact_invalid;
-        links[slot - 1].source = source;
+        links.mutable_at(slot - 1).source = source;
         output = existing;
         replaced = true;
         return server_status::success;

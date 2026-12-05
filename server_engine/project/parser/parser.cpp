@@ -1,4 +1,5 @@
 #include "../construction/source_replay_batch.hpp"
+#include "../construction/effective_replay.hpp"
 #include "../construction/header_binding_preparation.hpp"
 #include "../construction/execution_lanes.hpp"
 #include "char_array_value.hpp"
@@ -5763,6 +5764,7 @@ server_status apply_header_relative_bindings(
             return server_status::project_configuration_invalid;
         };
         {
+
             source_replay_batch01::phase phase("binding_prepare");
             CW_SOURCE_PROFILE(header_bind_prepare);
             namespace hp = header_binding_preparation01;
@@ -6007,6 +6009,7 @@ server_status apply_header_relative_bindings(
             ~batch_guard() { if (pending) G.abort_default_link_batch(before); }
         } batch{G, default_before};
         {
+
             source_replay_batch01::phase phase("csr_build");
             std::vector<override_csr::seed> seeds;
             seeds.reserve(default_before);
@@ -6018,6 +6021,7 @@ server_status apply_header_relative_bindings(
             csr.build(G.object_count(), seeds);
         }
         const auto finish_csr = [&]() -> server_status {
+
             source_replay_batch01::phase phase("finish_index");
             const auto result = G.finish_default_link_batch(default_before);
             if (succeeded(result)) batch.pending = false;
@@ -6057,6 +6061,17 @@ server_status apply_header_relative_bindings(
         };
         const bool direct = bulk_active && G.publish_direct_materialization_enabled();
         const unsigned replay_mode = direct ? source_replay_batch01::mode() : 0;
+        const bool effective_enabled = direct && replay_mode == 1 && effective_replay01::enabled();
+        const bool native_requested = effective_enabled;
+        if (native_requested && !G.native_links_allowed())
+            return server_status::project_configuration_invalid;
+        const bool native_provenance = native_requested;
+        if (native_requested) {
+            const auto status = G.begin_native_links();
+            if (!succeeded(status)) return status;
+        }
+        effective_replay01::cache<link_record, file_id> effective_cache;
+        std::span<const std::uint32_t> effective_seeds;
         source_replay_batch01::counters replay_stats;
         std::vector<std::uint32_t> replay_targets;
         constexpr std::size_t direct_limit = 256;
@@ -6079,6 +6094,8 @@ server_status apply_header_relative_bindings(
         // Static referent is fixed by the immutable binding; instance WHO changes only.
         const auto queue_known = [&](identity_ref object, const auto& op) -> server_status {
             const auto& binding = *op.binding;
+            if (effective_cache.active()) effective_cache.capture(
+                {{binding.static_referent, op.referent}, {{}, op.target}}, binding.source->file);
             direct_links[pending_count] = {{binding.static_referent ? binding.static_referent : object, op.referent}, {object, op.target}};
             direct_files[pending_count] = binding.source->file;
             ++pending_count;
@@ -6094,6 +6111,8 @@ server_status apply_header_relative_bindings(
             }
             auto status = resolve_source(referent);
             if (!succeeded(status)) return status;
+            if (effective_cache.active()) effective_cache.capture(
+                {{binding.static_referent, referent.member}, {{}, target.member}}, binding.source->file);
             link_handle link;
             const validated_binding::key key{
                 object_type.value(), target.member.value(), referent.member.value()};
@@ -6174,6 +6193,40 @@ server_status apply_header_relative_bindings(
         // Never resolve a skipped referent until a later fresh target needs it.
         const auto replay_compiled = [&](identity_ref object, type_ref object_type, auto& plan, bool no_overrides) -> server_status {
             auto entries = compiled_plans.entries(plan);
+            if (effective_enabled && !entries.empty()) {
+                if (const auto* cached = effective_cache.select(object_type.value(), effective_seeds)) {
+                    // No CSR claims, binding replay, endpoint resolution or per-recipe
+                    // key checks on a proven exact-signature hit. CSR state is
+                    // object-local; no later consumer observes its stamps for this WHO.
+                    using pattern = effective_replay01::cache<link_record, file_id>::pattern;
+                    const auto replay_pattern = [&](const pattern& p) -> server_status {
+                        const std::span<const link_record> records{p.links};
+                        const std::span<const file_id> files{p.files};
+                        if (native_requested && !records.empty()) {
+                            const auto flushed = flush_direct();
+                            if (!succeeded(flushed)) return flushed;
+                            std::size_t before = 0;
+                            const auto status = G.append_native_pattern(records,object,p.native_id,before);
+                            if (!succeeded(status)) return status;
+                            return destination->append_native_producer_pattern(files,before,p.native_provenance_id);
+                        }
+                        for (std::size_t pos = 0; pos < records.size();) {
+                            const auto n = (std::min)(records.size()-pos, direct_limit-pending_count);
+                            effective_replay01::expand(records.subspan(pos,n), files.subspan(pos,n), object,
+                                direct_links.data()+pending_count, direct_files.data()+pending_count);
+                            pending_count += n; pos += n;
+                            if (pending_count == direct_limit) {
+                                const auto status = flush_direct();
+                                if (!succeeded(status)) return status;
+                            }
+                        }
+                        return server_status::success;
+                    };
+                    const auto status = replay_pattern(*cached);
+                    if (!succeeded(status)) return status;
+                    return server_status::success;
+                }
+            }
             // Full-range shortcut needs BOTH exact uniqueness and successful prior
             // resolution of every recipe, plus proof of no explicit Source targets.
             if (replay_mode == 2 && no_overrides && !entries.empty() &&
@@ -6236,8 +6289,15 @@ server_status apply_header_relative_bindings(
                 if (found == nullptr) continue;
                 const auto type = found->type;
                 csr.begin(i, G.member_count(), G.endpoint_path_count());
+                if (effective_enabled) effective_seeds = csr.effective_seed_view(i);
                 const auto status = apply_object(G.identity(object), type, replay_mode == 2 && !csr.has_seeds(i));
                 if (!succeeded(status)) return status;
+                if (effective_cache.active()) {
+                    // Do not publish a pattern from a speculative pending batch.
+                    const auto flushed = flush_direct();
+                    if (!succeeded(flushed)) return flushed;
+                    effective_cache.commit();
+                }
             }
             return server_status::success;
         };
@@ -6248,7 +6308,7 @@ server_status apply_header_relative_bindings(
         }
 
         source_map deferred;
-        const auto staged = deferred.begin_new_link_staging(default_before);
+        const auto staged = deferred.begin_new_link_staging(default_before, native_provenance);
         if (!succeeded(staged)) return staged;
         destination = &deferred;
         if (estimate_ok && estimate) {
@@ -6256,6 +6316,7 @@ server_status apply_header_relative_bindings(
             (void)G.reserve_publish_default_links(estimate);
             (void)deferred.reserve_publish_contributions(estimate);
         }
+
         source_replay_batch01::phase apply_phase("apply_roots");
         std::size_t previous_end = roots.front().begin;
         for (const auto& root : roots) {
@@ -6275,8 +6336,10 @@ server_status apply_header_relative_bindings(
         apply_phase.finish();
         const auto indexed = finish_csr();
         if (!succeeded(indexed)) return indexed;
+        G.report_native_links();
         replay_stats.report(replay_mode, G.link_count()-default_before);
         source_replay_batch01::phase merge_phase("merge_provenance");
+
         return sources.merge_deferred_links(deferred);
     }
     catch (...) { return server_status::io_error; }

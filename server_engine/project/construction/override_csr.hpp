@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <vector>
+#include <span>
 #include <limits>
 #include <stdexcept>
 namespace cw::server::override_csr {
@@ -35,6 +36,10 @@ public:
         if(object+1>=offsets.size() || 2*(std::uint64_t(object)+1)<=generation) throw std::invalid_argument("CSR object order");
         generation=2*(std::uint64_t(object)+1);
         for(auto i=offsets[object];i<offsets[object+1];++i) stamp(targets[i],member_limit,path_limit)=generation;
+    }
+    [[nodiscard]] std::span<const std::uint32_t> effective_seed_view(std::size_t object) const {
+        if (object >= offsets.size() || offsets.size()-object < 2) throw std::invalid_argument("CSR object");
+        return std::span<const std::uint32_t>{targets}.subspan(offsets[object], offsets[object+1]-offsets[object]);
     }
     [[nodiscard]] bool has_seeds(std::size_t object) const {
         if (object >= offsets.size() || offsets.size()-object < 2) throw std::invalid_argument("CSR object");

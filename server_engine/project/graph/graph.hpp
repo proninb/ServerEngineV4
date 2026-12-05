@@ -11,6 +11,7 @@
 #include "construction_value.hpp"
 #include "constructor_defaults.hpp"
 #include "link_handle.hpp"
+#include "native_link_store.hpp"
 #include "member_index.hpp"
 #include "object_handle.hpp"
 #include "type_handle.hpp"
@@ -758,8 +759,16 @@ public:
 
     [[nodiscard]] std::span<const link_record>
     link_entries() const noexcept {
-        return links;
+        return links.dense_entries();
     }
+    // Only the full-image PUBLISH consumers may use this logical range.
+    [[nodiscard]] auto publish_link_entries() const noexcept { return links.entries(); }
+    [[nodiscard]] bool native_links_active() const noexcept { return links.native(); }
+    [[nodiscard]] bool native_links_allowed() const noexcept { return publish_index_elide && !publish_index_sealed; }
+    [[nodiscard]] server_status begin_native_links() noexcept;
+    [[nodiscard]] server_status append_native_pattern(std::span<const link_record>, identity_ref,
+        std::uint32_t&, std::size_t&) noexcept;
+    void report_native_links() const noexcept;
 
     [[nodiscard]] std::span<const object_initialization_record>
     initialization_entries() const noexcept {
@@ -965,7 +974,7 @@ private:
     std::vector<std::uint64_t> endpoint_path_hashes;
 #endif
 
-    std::vector<link_record> links;
+    native_links01::store<link_record> links;
     std::vector<object_initialization_record>
         object_initializations;
 
