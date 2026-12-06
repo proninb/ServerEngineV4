@@ -4,7 +4,7 @@
  * compiled.bin owns only semantic/query G. runtime.bin owns the disposable
  * physical construction program derived from G + ABI. Both files are written
  * only by Server; runtime.bin introduces no semantic identity space and no
- * generation identifier.
+ * generation identifier in the unsealed internal image. PUBLISH seals both headers.
  */
 #pragma once
 
@@ -85,6 +85,9 @@ public:
         return bytes.data() != nullptr;
     }
 
+    [[nodiscard]] artifact_generation::parsed publish_generation() const noexcept {
+        return artifact_generation::runtime(bytes);
+    }
     [[nodiscard]] std::span<const std::byte>
     section(compiled_project_section kind) const noexcept;
     [[nodiscard]] std::uint32_t record_size(compiled_project_section kind) const noexcept;

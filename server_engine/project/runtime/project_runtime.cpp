@@ -875,6 +875,12 @@ server_status create_resident_project(
 
     output.reset();
 
+    // Validate the generation before any runtime columns/SHM are consumed.
+    if (!artifact_generation::matches(compiled.publish_generation(),runtime_project.publish_generation())) {
+        diagnostics.emit(diagnostic(diagnostics::project_runtime_failed,operation)
+            .file(project_path).detail("compiled.bin/runtime.bin missing or mismatched PublishID; PUBLISH required").build());
+        return server_status::project_artifact_invalid;
+    }
     // Construction spans point into runtime_mapping; the mapping is
     // intentionally transient and dies after resident bindings are copied.
     (void)runtime_mapping;

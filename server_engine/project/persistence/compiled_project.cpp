@@ -964,8 +964,6 @@ compiled_project_view::bind(
         read_u32(
             image.data() + 24) !=
             compiled_project_directory_entry_size ||
-        read_u32(
-            image.data() + 28) != 0 ||
         read_u64(
             image.data() + 32) !=
             directory_offset ||
@@ -977,11 +975,8 @@ compiled_project_view::bind(
             invalid_image;
     }
 
-    if (!zero_bytes(
-            image.data() +
-                header_reserved_begin,
-            header_directory_crc_offset -
-                header_reserved_begin)) {
+    static_assert(header_reserved_begin == artifact_generation::compiled_stamp);
+    if (artifact_generation::compiled(image).status == artifact_generation::state::invalid) {
 
         return compiled_project_image_result::
             invalid_image;

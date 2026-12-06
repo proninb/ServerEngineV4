@@ -43,28 +43,9 @@ public:
             data=data.subspan(n);
         }
     }
-    void part(std::span<const std::byte> data) {
-        const std::uint64_t size=data.size(); add(std::as_bytes(std::span{&size,1})); add(data);
-    }
     digest finish() { digest result{}; check(BCryptFinishHash(hash,reinterpret_cast<PUCHAR>(result.data()),static_cast<ULONG>(result.size()),0)); return result; }
 };
 inline digest hash_bytes(std::span<const std::byte> bytes) { sha256 h; h.add(bytes); return h.finish(); }
-
-inline digest key_for(const compiled_project_view& graph,const runtime_binding_index& bindings,
-    std::span<const std::byte> runtime) {
-    sha256 h;
-    const std::uint64_t scalars[]{disk_magic,version,compact::magic,runtime.size(),
-        reinterpret_cast<std::uintptr_t>(runtime.data()),sizeof(void*),sizeof(compact::shape),sizeof(compact::edge),sizeof(compact::root)};
-    h.part(std::as_bytes(std::span{scalars}));
-    // Include the actual producer's compilation stamp. Rebuilding its TU
-    // invalidates old cache entries even when the wire format stays VAR3.
-    const auto producer = task_catalog_producer_revision();
-    h.part(std::as_bytes(std::span{producer.data(),producer.size()}));
-    const auto visit=[&](std::span<const std::byte> bytes){h.part(bytes);};
-    graph.visit_task_catalog_inputs(visit);
-    bindings.visit_task_catalog_inputs(visit);
-    return h.finish();
-}
 
 inline std::filesystem::path cache_path(const project_artifact_layout& layout) {
     if(layout.root.empty()) return {};
@@ -122,6 +103,9 @@ inline bool prepare(const project_artifact_layout& layout,const compiled_project
     const bool trace=audit || (::cw::server::production_publish::option("CW_TASK_CATALOG_CACHE_AUDIT")!=nullptr);
     output.cached={}; output.mapping.reset(); output.built.clear();
     std::filesystem::path path;
+    const auto generation=graph.publish_generation();
+    if(generation.status!=artifact_generation::state::stamped) return false;
+    static_assert(version==artifact_generation::catalog_schema);
     digest key{};
     bool eligible=false;
     const char* reason="disabled";
@@ -134,7 +118,12 @@ inline bool prepare(const project_artifact_layout& layout,const compiled_project
         const char* disabled=::cw::server::production_publish::option("CW_TASK_CATALOG_CACHE_DISABLE");
         if(disabled&&std::string_view(disabled)=="1") reason="disabled";
         else if((path=cache_path(layout)).empty()) reason="cache_path";
-        else { key=key_for(graph,bindings,runtime); eligible=true; reason=allow_read?"missing_or_invalid":"publish"; }
+        else {
+            key=artifact_generation::catalog_key(generation.id,
+                reinterpret_cast<std::uintptr_t>(runtime.data()),runtime.size());
+            std::fprintf(stderr,"TASK_CATALOG_GENERATION schema=%u input_bytes=0\n",version);
+            eligible=true; reason=allow_read?"missing_or_invalid":"publish";
+        }
         key_ms=elapsed(begin);
         if(eligible&&allow_read) {
             const auto read_start=clock::now();

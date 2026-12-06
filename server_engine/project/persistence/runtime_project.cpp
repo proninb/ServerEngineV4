@@ -322,7 +322,8 @@ runtime_project_view::bind(
         read_u32(image.data() + 12) != runtime_project_header_size ||
         read_u32(image.data() + 16) != runtime_project_directory_count ||
         read_u32(image.data() + 20) != runtime_project_directory_entry_size ||
-        read_u64(image.data() + 24) != image.size())
+        read_u64(image.data() + 24) != image.size() ||
+        artifact_generation::runtime(image).status == artifact_generation::state::invalid)
         return runtime_project_image_result::invalid_image;
 
     std::uint64_t previous_end = runtime_project_prefix_size;

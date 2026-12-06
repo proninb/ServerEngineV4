@@ -2,6 +2,7 @@
 #include "runtime_system.hpp"
 #include "../task/runtime/task_variables.hpp"
 #include "../task/runtime/task_compact_catalog.hpp"
+#include "../task/runtime/catalog_preparation.hpp"
 
 #include <array>
 #include <charconv>
@@ -2714,7 +2715,8 @@ bool build_task_variable_catalog(const compiled_project_view& project,
         std::vector<cc::shape> shapes;
         std::vector<cc::edge> edges;
         std::vector<cc::root> roots;
-        std::unordered_map<std::string, cc::slice> interned;
+        catalog_preparation::name_pool<cc::slice> compact_names(names);
+        compact_names.reserve(project.object_count());
         std::unordered_map<std::uint32_t,std::uint32_t> ids;
         const auto fail = [&](const char* reason) noexcept {
             if(audit) std::fprintf(stderr,"TASK_CATALOG_FAILURE stage=%s reason=%s handle=%u type_raw=%u names_bytes=%zu roots=%zu shapes=%zu edges=%zu\n  name=%s\n  source=%s\n  detail=%s\n",
@@ -2722,12 +2724,7 @@ bool build_task_variable_catalog(const compiled_project_view& project,
             return false;
         };
         const auto store = [&](std::string_view spelling, cc::slice& slice) {
-            if(spelling.empty()){slice={};return true;}
-            std::string key(spelling);
-            if(const auto it=interned.find(key);it!=interned.end()){slice=it->second;return true;}
-            if(spelling.size()>UINT32_MAX-names.size())return false;
-            slice={static_cast<std::uint32_t>(names.size()),static_cast<std::uint32_t>(spelling.size())};
-            names.append(key); interned.emplace(std::move(key),slice); return true;
+            return compact_names.store(spelling,slice);
         };
         const auto text=[&](cc::slice s){return std::string_view(names).substr(s.offset,s.size);};
         phase("alias_storage");
@@ -2835,12 +2832,13 @@ bool build_task_variable_catalog(const compiled_project_view& project,
         phase("serialize_catalog");
         std::vector<std::uint32_t> order(roots.size());
         for(std::size_t i=0;i<order.size();++i)order[i]=static_cast<std::uint32_t>(i);
-        std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return text(roots[a].name)<text(roots[b].name);});
+        catalog_preparation::stable_radix(order,[&](auto i){return text(roots[i].name);});
         phase("encode");
         if(!cc::encode(names,shapes,edges,roots,order,output))return fail("encode");
         phase("verify_image");
         const cc::view check(output,runtime);if(!check.valid()){output.clear();return fail("verify_image");}
         phase("done");
+        std::fprintf(stderr,"TASK_CATALOG_PRODUCTION interner=flat sort=radix reserve=1\n");
         if(audit)std::fprintf(stderr,"TASK_CATALOG_COMPACT roots=%zu shapes=%zu edges=%zu names_bytes=%zu catalog_bytes=%zu\n",roots.size(),shapes.size(),edges.size(),names.size(),output.size());
         return true;
     }catch(const std::exception& e){if(audit)std::fprintf(stderr,"TASK_CATALOG_FAILURE stage=%s reason=exception handle=%u type_raw=%u what=%s\n",stage,handle_value,type_raw,e.what());output.clear();return false;}

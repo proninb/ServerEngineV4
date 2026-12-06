@@ -56,6 +56,16 @@ inline bool encode(std::string_view names,
         edges.size() >= none || roots.size() >= none || roots.size()!=order.size()) return false;
     footer f;
     std::vector<std::byte> image;
+    {
+        std::size_t total=sizeof(variable_catalog_header);
+        const auto add=[&](std::size_t n,std::size_t stride) {
+            if(total>image.max_size()||n>(image.max_size()-total)/stride)return false;
+            total+=n*stride;return true;
+        };
+        if(!add(names.size(),1)||!add(shapes.size(),sizeof(shape))||!add(edges.size(),sizeof(edge))||
+            !add(roots.size(),sizeof(root))||!add(order.size(),sizeof(std::uint32_t))||!add(1,sizeof(footer)))return false;
+        image.reserve(total);
+    }
     auto append = [&](range& r, const void* p, std::size_t n, std::size_t stride) {
         if (n > (image.max_size()-image.size())/stride) return false;
         r={image.size(),n}; const auto at=image.size(); image.resize(at+n*stride);

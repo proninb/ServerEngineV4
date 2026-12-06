@@ -18,6 +18,7 @@
 #include "frontend/source_discovery.hpp"
 #include "parser/parser.hpp"
 #include "persistence/compiled_project.hpp"
+#include "persistence/crc64_ecma.hpp"
 #include "persistence/runtime_project.hpp"
 #include "persistence/database.hpp"
 #include "persistence/project_artifact.hpp"
@@ -432,6 +433,16 @@ persist_compiled(
             full_persistence_stage::validate);
     }
 
+    // Every persisted full construction gets a fresh generation. No opt-in.
+    const auto generation=artifact_generation::generate();
+    {
+        auto bytes=mapping.bytes();
+        if (!artifact_generation::stamp_compiled(bytes,generation))
+            return persistence_io_failure(full_persistence_stage::encode);
+        artifact_generation::write(bytes,artifact_generation::compiled_crc,std::uint64_t{0});
+        artifact_generation::write(bytes,artifact_generation::compiled_crc,
+            persistence_crc64(bytes.first(compiled_project_header_size)));
+    }
     checkpoint(&full_construction_telemetry::compiled_validate_ns);
     shm_layout runtime_layout;
 
@@ -560,6 +571,10 @@ persist_compiled(
             full_persistence_stage::encode);
     }
 
+    // An unsealed or mismatched primary pair cannot enter resident creation.
+    // Complete the pair only after every physical column was encoded.
+    if (!artifact_generation::stamp_runtime(runtime_mapping.bytes(),generation))
+        return persistence_io_failure(full_persistence_stage::encode);
     // PUBLISH owns physical correctness. LOAD only attaches mmap views.
     checkpoint(&full_construction_telemetry::compiled_runtime_encode_ns);
     if (telemetry != nullptr) {

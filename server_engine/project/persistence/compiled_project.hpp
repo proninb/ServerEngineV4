@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "publish_generation.hpp"
 #include "project_artifact.hpp"
 #include "shared_link_index_experiment.hpp"
 #include <source_location>
@@ -365,6 +366,9 @@ public:
         return assign_count_value;
     }
 
+    [[nodiscard]] artifact_generation::parsed publish_generation() const noexcept {
+        return artifact_generation::compiled(bytes);
+    }
     [[nodiscard]] std::uint32_t format_version() const noexcept;
 
     [[nodiscard]] std::string_view string(

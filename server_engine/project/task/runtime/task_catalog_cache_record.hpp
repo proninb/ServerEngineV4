@@ -10,7 +10,7 @@
 namespace cw::server::task_runtime::catalog_cache {
 using digest = std::array<std::byte, 32>;
 inline constexpr std::uint64_t disk_magic = 0x3145484341435754ull;
-inline constexpr std::uint32_t version = 2; // Bump if producer semantics or key coverage changes.
+inline constexpr std::uint32_t version = 3; // Bump if producer semantics or key coverage changes.
 inline constexpr std::size_t max_payload = 512ull * 1024 * 1024;
 struct record {
     std::uint64_t magic = disk_magic;
