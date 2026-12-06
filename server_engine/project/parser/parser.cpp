@@ -1,4 +1,5 @@
 #include "../construction/source_replay_batch.hpp"
+#include "../construction/binding_index.hpp"
 #include "../construction/effective_replay.hpp"
 #include "../construction/header_binding_preparation.hpp"
 #include "../construction/execution_lanes.hpp"
@@ -5758,7 +5759,11 @@ server_status apply_header_relative_bindings(
             source_typed_endpoint target, referent;
             mutable validated_binding::memo validation;
         };
-        std::unordered_multimap<std::uint32_t, resolved_binding> by_type;
+        using binding_index = header_binding_index::index<resolved_binding>;
+        binding_index by_type;
+        const bool native_plan = !roots.empty() && G.publish_direct_materialization_enabled() &&
+            source_replay_batch01::mode() == 1 && effective_replay01::enabled();
+
         const auto fail_binding = [&](const header_relative_binding_v2& binding, std::string_view message) {
             if (failure) *failure = {parser_failure_kind::semantic, binding.file, binding.source, message};
             return server_status::project_configuration_invalid;
@@ -5867,8 +5872,7 @@ server_status apply_header_relative_bindings(
                 work_ns = hp::now()-started;
                 reports[0].stats=cache.stats; reports[0].bytes=cache.bytes(); reports[0].ns=work_ns;
             } else {
-                struct prepared_item { resolved_binding value{}; std::string_view error{}; };
-                std::vector<prepared_item> prepared(bindings.size());
+                std::vector<binding_index::prepared_item> prepared(bindings.size());
                 std::vector<std::size_t> failed(workers, bindings.size());
                 std::vector<server_status> statuses(workers, server_status::success);
                 const auto run = [&](std::size_t lane) noexcept {
@@ -5903,11 +5907,22 @@ server_status apply_header_relative_bindings(
                     if (failed[lane]<bindings.size()) return fail_binding(bindings[failed[lane]],prepared[failed[lane]].error);
                 }
                 const auto merge_started=hp::now();
-                for (auto& item : prepared) {
-                    CW_SOURCE_BIND_COUNT(bindings_visited);
-                    CW_SOURCE_BIND_COUNT(bindings_decoded);
-                    const auto owner=item.value.target.object_type.value();
-                    by_type.emplace(owner,std::move(item.value));
+                if (native_plan && by_type.adopt(prepared, [](const resolved_binding& value) {
+                        return value.target.object_type.value();
+                    })) {
+                    // Same records, same per-Type sequence; no hash-node materialization.
+                    // Keep existing sampled counter semantics when compiled with probes.
+                    for (std::size_t i=0; i<by_type.size(); ++i) {
+                        CW_SOURCE_BIND_COUNT(bindings_visited);
+                        CW_SOURCE_BIND_COUNT(bindings_decoded);
+                    }
+                } else {
+                    for (auto& item : prepared) {
+                        CW_SOURCE_BIND_COUNT(bindings_visited);
+                        CW_SOURCE_BIND_COUNT(bindings_decoded);
+                        const auto owner=item.value.target.object_type.value();
+                        by_type.emplace(owner,std::move(item.value));
+                    }
                 }
                 merge_ns=hp::now()-merge_started;
             }
@@ -5954,7 +5969,7 @@ server_status apply_header_relative_bindings(
         constexpr std::size_t unavailable = reserve_limit + 1;
         std::size_t estimate = 0;
         bool estimate_ok = false;
-        if (G.publish_batch_reserve_enabled() && !roots.empty()) {
+        if (!native_plan && G.publish_batch_reserve_enabled() && !roots.empty()) {
             try {
                 std::unordered_map<std::uint32_t, std::size_t> visit_counts;
                 const auto count_type = [&](auto&& self, type_ref type, unsigned depth) -> std::size_t {
@@ -6142,9 +6157,7 @@ server_status apply_header_relative_bindings(
         const auto apply = [&](auto&& self, identity_ref object, type_ref object_type, type_ref type) -> server_status {
             if (!contains(contains, type)) return server_status::success;
             if (prefix.size() >= 128) return server_status::project_configuration_invalid;
-            const auto [begin, end] = by_type.equal_range(type.value());
-            for (auto it = begin; it != end; ++it) {
-                const auto& binding = it->second;
+            const auto applied = by_type.each(type.value(), server_status::success, [&](const resolved_binding& binding) -> server_status {
                 object_endpoint target, referent;
                 auto status = resolve_relative(object, object_type, prefix, binding.target, target);
                 if (!succeeded(status)) return status;
@@ -6153,7 +6166,9 @@ server_status apply_header_relative_bindings(
                 });
                 if (!succeeded(status)) return status;
                 compiled_plans.record(binding, target.member, referent.member, prefix);
-            }
+                return server_status::success;
+            });
+            if (!succeeded(applied)) return applied;
 
             const auto visit = [&](type_ref child, endpoint_path_step step) {
                 if (!contains(contains, child)) return server_status::success;

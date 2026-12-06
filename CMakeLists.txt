@@ -1867,3 +1867,12 @@ endforeach()
 if(NOT CW_HEADER_CTOR_STRING_BATCH)
     message(FATAL_ERROR "Production integration requires CW_HEADER_CTOR_STRING_BATCH=ON")
 endif()
+
+
+# Compact Header binding index regression: exact equal_range ordering and stable ownership.
+if(BUILD_TESTING)
+    add_executable(ServerEngineV4HeaderBindingIndexTests tests/header_binding_index_tests.cpp)
+    target_include_directories(ServerEngineV4HeaderBindingIndexTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/server_engine)
+    target_compile_features(ServerEngineV4HeaderBindingIndexTests PRIVATE cxx_std_20)
+    add_test(NAME header_binding_index COMMAND ServerEngineV4HeaderBindingIndexTests)
+endif()
